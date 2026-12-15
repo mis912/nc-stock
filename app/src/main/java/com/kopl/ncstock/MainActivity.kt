@@ -22,6 +22,7 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.*
+import androidx.camera.core.Camera
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -398,7 +399,7 @@ class MainActivity : AppCompatActivity() {
     }
     private fun feedback(ok: Boolean) {
         try { tg?.startTone(if (ok) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_NACK, if (ok) 150 else 300) } catch (e: Exception) {}
-        try { @Suppress("DEPRECATION") (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator).vibrate(if (ok) 50L else 200L) } catch (e: Exception) {}
+        try { val vb = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator; vb.vibrate(if (ok) 50L else 200L) } catch (e: Exception) {}
     }
 
     /* ---------- CAMERA ---------- */
