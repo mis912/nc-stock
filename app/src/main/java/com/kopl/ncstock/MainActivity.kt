@@ -1,11 +1,15 @@
 package com.kopl.ncstock
 
+import android.Manifest
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +21,7 @@ import android.os.Vibrator
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
+import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -26,19 +31,38 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /* ================= DATA ================= */
 class Roll(var roll: String, var gauge: String, var width: String, var len: Double, var gw: Double, var nw: Double,
@@ -116,6 +140,65 @@ object Store {
     }
 }
 
+/* ================= EXCEL (.xlsx) ================= */
+object Xl {
+    class Sheet(val name: String, val widths: List<Int>) {
+        val rows = ArrayList<Pair<Int, List<Any?>>>()
+        fun add(style: Int, vararg c: Any?) { rows.add(Pair(style, c.toList())) }
+    }
+    private const val NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    private const val STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0B3A6B"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"""
+
+    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    private fun col(i: Int): String { var n = i; var s = ""; do { s = ('A' + n % 26) + s; n = n / 26 - 1 } while (n >= 0); return s }
+
+    private fun sheetXml(s: Sheet): String {
+        val sb = StringBuilder()
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"$NS\"><cols>")
+        s.widths.forEachIndexed { i, w -> sb.append("<col min=\"${i + 1}\" max=\"${i + 1}\" width=\"$w\" customWidth=\"1\"/>") }
+        sb.append("</cols><sheetData>")
+        s.rows.forEachIndexed { ri, row ->
+            sb.append("<row r=\"${ri + 1}\">")
+            row.second.forEachIndexed { ci, v ->
+                if (v != null && v.toString().isNotEmpty()) {
+                    val ref = col(ci) + (ri + 1)
+                    if (v is Number) sb.append("<c r=\"$ref\" s=\"${row.first}\"><v>$v</v></c>")
+                    else sb.append("<c r=\"$ref\" t=\"inlineStr\" s=\"${row.first}\"><is><t xml:space=\"preserve\">${esc(v.toString())}</t></is></c>")
+                }
+            }
+            sb.append("</row>")
+        }
+        sb.append("</sheetData></worksheet>")
+        return sb.toString()
+    }
+
+    fun build(sheets: List<Sheet>): ByteArray {
+        val bo = ByteArrayOutputStream()
+        ZipOutputStream(bo).use { z ->
+            fun put(n: String, s: String) { z.putNextEntry(ZipEntry(n)); z.write(s.toByteArray(Charsets.UTF_8)); z.closeEntry() }
+            val h = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            val ct = StringBuilder(h + "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>")
+            sheets.forEachIndexed { i, _ -> ct.append("<Override PartName=\"/xl/worksheets/sheet${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>") }
+            ct.append("</Types>")
+            put("[Content_Types].xml", ct.toString())
+            put("_rels/.rels", h + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+            val wb = StringBuilder(h + "<workbook xmlns=\"$NS\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>")
+            val rel = StringBuilder(h + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+            sheets.forEachIndexed { i, s ->
+                wb.append("<sheet name=\"${esc(s.name)}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>")
+                rel.append("<Relationship Id=\"rId${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1}.xml\"/>")
+                put("xl/worksheets/sheet${i + 1}.xml", sheetXml(s))
+            }
+            rel.append("<Relationship Id=\"rId${sheets.size + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>")
+            wb.append("</sheets></workbook>")
+            put("xl/workbook.xml", wb.toString())
+            put("xl/_rels/workbook.xml.rels", rel.toString())
+            put("xl/styles.xml", STYLES)
+        }
+        return bo.toByteArray()
+    }
+}
+
 /* ================= PARSING ================= */
 class L(val text: String, val box: Rect)
 
@@ -134,8 +217,15 @@ val VL = mapOf(
     "gauge" to Regex("\\d+\\s*/?\\s*[A-Z]{3,6}|\\d+", IC),
     "width" to Regex("\\d+(\\s*/\\s*[\\d.]+\\s*[\"”'″]*)?"),
     "len" to NUMV, "gw" to NUMV, "nw" to NUMV)
+val FB = mapOf(
+    "roll" to Regex("(?:ROLL|REEL)[^A-Z0-9\\n]{0,6}(?:REEL)?[^A-Z0-9\\n]{0,6}(?:NO\\.?|NUMBER)?[^A-Z0-9\\n]{0,6}((?=[A-Z0-9\\-/]*\\d)[A-Z0-9][A-Z0-9\\-/]{2,})", IC),
+    "gauge" to Regex("(?:THICK(?:NESS)?|GAUGE)[^0-9\\n]{0,20}(\\d+\\s*/?\\s*[A-Z]{0,6})", IC),
+    "width" to Regex("WIDTH[^0-9\\n]{0,15}(\\d+(?:\\s*/\\s*[\\d.]+\\s*[\"”'″]*)?)", IC),
+    "len" to Regex("LEN(?:GTH)?[^0-9\\n]{0,20}(\\d+(?:[.,]\\d+)?)", IC),
+    "gw" to Regex("GROSS[^0-9\\n]{0,20}(\\d+(?:[.,]\\d+)?)", IC),
+    "nw" to Regex("\\bNET[^0-9\\n]{0,20}(\\d+(?:[.,]\\d+)?)", IC))
 
-fun parse(ls: List<L>): Map<String, String> {
+fun parseRaw(ls: List<L>): Map<String, String> {
     val f = HashMap<String, String>()
     for (k in F) {
         for (l in ls) {
@@ -156,7 +246,20 @@ fun parse(ls: List<L>): Map<String, String> {
             if (v != null) { f[k] = v; break }
         }
     }
-    return norm(f)
+    return f
+}
+
+fun extract(t: Text): Map<String, String> {
+    val ls = ArrayList<L>()
+    for (b in t.textBlocks) for (l in b.lines) { val bb = l.boundingBox ?: continue; ls.add(L(l.text, bb)) }
+    val raw = HashMap(parseRaw(ls))
+    for (k in F) {
+        if (raw[k].isNullOrEmpty()) {
+            val v = FB[k]!!.find(t.text)?.groupValues?.getOrNull(1)
+            if (!v.isNullOrEmpty()) raw[k] = v
+        }
+    }
+    return norm(raw)
 }
 
 fun norm(f: Map<String, String>): Map<String, String> {
@@ -197,9 +300,10 @@ fun lev(a: String, b: String): Int {
 }
 
 fun fmt(d: Double): String = String.format(Locale.US, "%.1f", d)
+fun r1(d: Double): Double = Math.round(d * 10.0) / 10.0
 fun numStr(d: Double): String = if (d == 0.0) "" else d.toString().removeSuffix(".0")
 
-class ScanItem(val uri: Uri, val bmp: Bitmap?, var f: MutableMap<String, String>, val text: String, val bc: String) {
+class ScanItem(val bmp: Bitmap?, val jpg: ByteArray?, var f: MutableMap<String, String>, val text: String, val bc: String) {
     var key: String? = null
     var state = 1
     var msg = ""
@@ -211,6 +315,7 @@ class MainActivity : AppCompatActivity() {
     private val GREEN = 0xFF16A34A.toInt(); private val ORANGE = 0xFFEA580C.toInt(); private val RED = 0xFFDC2626.toInt()
     private val AMBER = 0xFFD97706.toInt(); private val BG = 0xFFF4F6FA.toInt(); private val TXT = 0xFF0F172A.toInt()
     private val SUB = 0xFF64748B.toInt(); private val LINE = 0xFFE2E8F0.toInt()
+    private val XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
     private lateinit var homeV: ScrollView
     private lateinit var homeCol: LinearLayout
@@ -232,6 +337,34 @@ class MainActivity : AppCompatActivity() {
     private lateinit var loadingV: FrameLayout
     private lateinit var loadingTv: TextView
 
+    // camera screen
+    private lateinit var camV: FrameLayout
+    private lateinit var pv: PreviewView
+    private lateinit var guide: View
+    private lateinit var flashV: View
+    private lateinit var camTitle: TextView
+    private lateinit var camHint: TextView
+    private lateinit var camInfo: TextView
+    private lateinit var torchB: TextView
+    private lateinit var autoB: TextView
+    private lateinit var doneB: TextView
+    private lateinit var thumbB: ImageView
+    private lateinit var shutterB: FrameLayout
+    private var provider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var autoOn = true
+    private var torchOn = false
+    private var capturing = false
+    private var camBusy = false
+    @Volatile private var camActive = false
+    private var lastFrameAt = 0L
+    private var lastAutoAt = 0L
+    private var stableCount = 0
+    private val camBatch = ArrayList<ScanItem>()
+    private val camExec = Executors.newSingleThreadExecutor()
+    private val analysisExec = Executors.newSingleThreadExecutor()
+
     private var tab = 0
     private var scanMode = "IN"
     private var stockFilter = "IN"
@@ -239,7 +372,7 @@ class MainActivity : AppCompatActivity() {
     private var query = ""
     private var stockLimit = 60
     private var histLimit = 60
-    private var pending = ""
+    private var pending = ByteArray(0)
     private val expanded = HashSet<String>()
     private val reviewItems = ArrayList<ScanItem>()
     private val recog = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -247,6 +380,9 @@ class MainActivity : AppCompatActivity() {
     private var tg: ToneGenerator? = null
     private val df = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
 
+    private val camPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) openCamera() else toast("Camera permission chahiye (Settings > Apps > NC Stock)")
+    }
     private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
         if (res.resultCode == RESULT_OK) {
             val r = GmsDocumentScanningResult.fromActivityResultIntent(res.data)
@@ -255,7 +391,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private val saver = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { u ->
-        if (u != null) { contentResolver.openOutputStream(u)?.use { it.write(pending.toByteArray()) }; toast("File save ho gayi") }
+        if (u != null) { contentResolver.openOutputStream(u)?.use { it.write(pending) }; toast("File save ho gayi") }
     }
     private val opener = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) {
@@ -291,7 +427,7 @@ class MainActivity : AppCompatActivity() {
     private fun press(v: View) {
         v.setOnTouchListener { x, e ->
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> x.animate().scaleX(.96f).scaleY(.96f).setDuration(90).start()
+                MotionEvent.ACTION_DOWN -> x.animate().scaleX(.95f).scaleY(.95f).setDuration(90).start()
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> x.animate().scaleX(1f).scaleY(1f).setDuration(130).start()
             }
             false
@@ -350,7 +486,8 @@ class MainActivity : AppCompatActivity() {
         buildUi()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (reviewV.visibility == View.VISIBLE) closeReview()
+                if (camV.visibility == View.VISIBLE) closeCameraAsk()
+                else if (reviewV.visibility == View.VISIBLE) closeReview()
                 else if (tab != 0) showTab(0)
                 else finish()
             }
@@ -425,6 +562,8 @@ class MainActivity : AppCompatActivity() {
         reviewV.addView(bb, lp())
         rootF.addView(reviewV, FrameLayout.LayoutParams(-1, -1))
 
+        buildCamera(rootF)
+
         // loading overlay
         loadingV = FrameLayout(this).apply { setBackgroundColor(0xCC0B3A6B.toInt()); visibility = View.GONE; isClickable = true }
         val lb = vbox().apply { gravity = Gravity.CENTER }
@@ -453,6 +592,236 @@ class MainActivity : AppCompatActivity() {
     }
     private fun refresh() {
         when (tab) { 0 -> renderHome(); 1 -> renderStock(); 2 -> renderHist(); 3 -> renderMore() }
+    }
+
+    /* ---------- CAMERA SCREEN ---------- */
+    private fun guideBg(c: Int) = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(dp(3), c); cornerRadius = dp(18).toFloat() }
+
+    private fun buildCamera(root: FrameLayout) {
+        camV = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); visibility = View.GONE; isClickable = true }
+        pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+        camV.addView(pv, FrameLayout.LayoutParams(-1, -1))
+        val gw = (resources.displayMetrics.widthPixels * 0.9f).toInt()
+        guide = View(this).apply { background = guideBg(Color.WHITE) }
+        camV.addView(guide, FrameLayout.LayoutParams(gw, (gw * 0.7f).toInt(), Gravity.CENTER))
+        flashV = View(this).apply { setBackgroundColor(Color.WHITE); alpha = 0f }
+        camV.addView(flashV, FrameLayout.LayoutParams(-1, -1))
+
+        val top = hbox().apply { setBackgroundColor(0x99000000.toInt()); setPadding(dp(8), dp(10), dp(12), dp(10)) }
+        top.addView(tv("✕", 22f, true, Color.WHITE).apply { setPadding(dp(12), dp(6), dp(12), dp(6)); setOnClickListener { closeCameraAsk() } })
+        camTitle = tv("", 17f, true, Color.WHITE)
+        top.addView(camTitle, lp(0, -2).apply { weight = 1f })
+        torchB = tv("🔦", 20f).apply { alpha = 0.6f; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { toggleTorch() } }
+        autoB = tv("AUTO", 12f, true, Color.WHITE).apply { setPadding(dp(12), dp(6), dp(12), dp(6)); setOnClickListener { autoOn = !autoOn; styleAuto() } }
+        top.addView(torchB); top.addView(autoB)
+        camV.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        camHint = tv("", 14f, true, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(dp(14), dp(8), dp(14), dp(8)); background = rounded(0x99000000.toInt(), 20) }
+        camV.addView(camHint, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(84) })
+
+        val bot = vbox().apply { setBackgroundColor(0x99000000.toInt()); setPadding(dp(16), dp(10), dp(16), dp(18)) }
+        camInfo = tv("", 13f, true, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(10)) }
+        bot.addView(camInfo, lp())
+        val row = hbox()
+        thumbB = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(0x33FFFFFF, 12); clipToOutline = true }
+        val left = FrameLayout(this); left.addView(thumbB, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.START or Gravity.CENTER_VERTICAL))
+        shutterB = FrameLayout(this)
+        val ring = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.TRANSPARENT); setStroke(dp(4), Color.WHITE) } }
+        val core = View(this).apply { background = oval(Color.WHITE) }
+        shutterB.addView(ring, FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER))
+        shutterB.addView(core, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.CENTER))
+        shutterB.setOnClickListener { capture(false) }; press(shutterB)
+        val mid = FrameLayout(this); mid.addView(shutterB, FrameLayout.LayoutParams(dp(84), dp(84), Gravity.CENTER))
+        doneB = tv("DONE ✓", 15f, true, Color.WHITE).apply {
+            background = rounded(GREEN, 22); setPadding(dp(18), dp(12), dp(18), dp(12)); visibility = View.INVISIBLE; setOnClickListener { finishCamera() }
+        }
+        val right = FrameLayout(this); right.addView(doneB, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        row.addView(left, lp(0, dp(84)).apply { weight = 1f })
+        row.addView(mid, lp(0, dp(84)).apply { weight = 1f })
+        row.addView(right, lp(0, dp(84)).apply { weight = 1f })
+        bot.addView(row, lp())
+        camV.addView(bot, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        root.addView(camV, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun styleAuto() {
+        autoB.text = if (autoOn) "AUTO ON" else "AUTO OFF"
+        autoB.background = rounded(if (autoOn) GREEN else 0x55FFFFFF, 14)
+    }
+    private fun camSay(m: String, good: Boolean) { camHint.text = m; guide.background = guideBg(if (good) GREEN else Color.WHITE) }
+    private fun flash() { flashV.alpha = 0.75f; flashV.animate().alpha(0f).setDuration(200).start() }
+    private fun toggleTorch() {
+        val c = camera ?: return
+        torchOn = !torchOn; c.cameraControl.enableTorch(torchOn); torchB.alpha = if (torchOn) 1f else 0.6f
+    }
+
+    private fun startScan(m: String) {
+        scanMode = m
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) openCamera()
+        else camPerm.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun openCamera() {
+        camBatch.clear(); capturing = false; camBusy = false; stableCount = 0; torchOn = false; torchB.alpha = 0.6f
+        camTitle.text = if (scanMode == "IN") "Scan IN  ⬇" else "Scan OUT  ⬆"
+        styleAuto(); camSay("Sticker ko frame ke andar rakho", false)
+        camInfo.text = ""; doneB.visibility = View.INVISIBLE; thumbB.setImageDrawable(null)
+        camV.alpha = 0f; camV.visibility = View.VISIBLE; camV.animate().alpha(1f).setDuration(200).start()
+        val fut = ProcessCameraProvider.getInstance(this)
+        fut.addListener({
+            try {
+                val prov = fut.get(); provider = prov
+                val pre = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+                val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+                val an = ImageAnalysis.Builder().setTargetResolution(Size(960, 1280))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                an.setAnalyzer(analysisExec) { px -> analyzeFrame(px) }
+                prov.unbindAll()
+                try {
+                    camera = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pre, ic, an)
+                } catch (e: Exception) {
+                    prov.unbindAll()
+                    camera = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pre, ic)
+                    autoOn = false; styleAuto(); toast("Is phone mein AUTO off hai, shutter dabao")
+                }
+                imageCapture = ic; camActive = true
+                pv.setOnTouchListener { v, e ->
+                    if (e.action == MotionEvent.ACTION_UP) {
+                        val c = camera
+                        if (c != null) {
+                            val p = pv.meteringPointFactory.createPoint(e.x, e.y)
+                            c.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(p).build())
+                        }
+                        v.performClick()
+                    }
+                    true
+                }
+            } catch (e: Exception) { toast("Camera start nahi hua"); closeCamera() }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun closeCamera() {
+        camActive = false
+        try { provider?.unbindAll() } catch (e: Exception) {}
+        camera = null; imageCapture = null
+        camV.visibility = View.GONE
+    }
+    private fun closeCameraAsk() {
+        if (camBatch.isEmpty()) closeCamera()
+        else confirm("${camBatch.size} scan discard kar dun?") { camBatch.clear(); closeCamera() }
+    }
+    private fun finishCamera() {
+        if (camBatch.isEmpty()) { toast("Pehle koi sticker scan karo"); return }
+        val items = ArrayList(camBatch)
+        closeCamera(); openReview(items)
+    }
+
+    @androidx.annotation.OptIn(ExperimentalGetImage::class)
+    private fun analyzeFrame(px: ImageProxy) {
+        val media = px.image
+        val now = System.currentTimeMillis()
+        if (media == null || !camActive || !autoOn || capturing || camBusy || now - lastFrameAt < 350) { px.close(); return }
+        lastFrameAt = now; camBusy = true
+        val img = InputImage.fromMediaImage(media, px.imageInfo.rotationDegrees)
+        recog.process(img).addOnCompleteListener { rt ->
+            try {
+                if (rt.isSuccessful) {
+                    val t = rt.result.text
+                    onDetect(F.count { LB[it]!!.containsMatchIn(t) })
+                }
+            } catch (e: Exception) {}
+            camBusy = false; px.close()
+        }
+    }
+    private fun onDetect(hits: Int) {
+        if (!camActive || capturing) return
+        if (hits >= 3) {
+            stableCount++
+            camSay("Sticker mila ✔ haath sthir rakho", true)
+            val now = System.currentTimeMillis()
+            if (stableCount >= 2 && now - lastAutoAt > 2500) { lastAutoAt = now; stableCount = 0; capture(true) }
+        } else {
+            stableCount = 0
+            camSay("Sticker ko frame ke andar rakho", false)
+        }
+    }
+
+    private fun capture(auto: Boolean) {
+        val ic = imageCapture ?: return
+        if (capturing) return
+        capturing = true; flash()
+        ic.takePicture(camExec, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                var bmp: Bitmap? = null
+                try {
+                    val rot = image.imageInfo.rotationDegrees
+                    var b = image.toBitmap()
+                    if (rot != 0) { val m = Matrix(); m.postRotate(rot.toFloat()); b = Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true) }
+                    val s = minOf(1f, 1800f / maxOf(b.width, b.height))
+                    if (s < 1f) b = Bitmap.createScaledBitmap(b, (b.width * s).toInt(), (b.height * s).toInt(), true)
+                    bmp = b
+                } catch (e: Exception) {
+                } finally { image.close() }
+                val out = bmp
+                runOnUiThread {
+                    if (out == null) { capturing = false; toast("Capture fail, dobara try karo") }
+                    else ocrBitmap(out) { si -> capturing = false; addCaptured(si, auto) }
+                }
+            }
+            override fun onError(e: ImageCaptureException) { runOnUiThread { capturing = false; toast("Capture fail, dobara try karo") } }
+        })
+    }
+
+    private fun addCaptured(si: ScanItem, auto: Boolean) {
+        evalItem(si)
+        val k = si.key
+        if (!k.isNullOrEmpty() && camBatch.any { it.key == k }) {
+            lastAutoAt = System.currentTimeMillis() + 2000
+            camSay("Ye roll pehle scan ho chuka ($k). Agla sticker lao", false)
+            if (!auto) feedback(false)
+            return
+        }
+        if (auto && k.isNullOrEmpty() && (si.f["roll"] ?: "").isEmpty()) {
+            camSay("Sticker clear nahi padha, thoda paas ya sthir rakho", false)
+            return
+        }
+        camBatch.add(si); feedback(true)
+        thumbB.setImageBitmap(si.bmp)
+        doneB.text = "DONE (${camBatch.size}) ✓"; doneB.visibility = View.VISIBLE
+        camInfo.setTextColor(if (si.state == 0) 0xFF86EFAC.toInt() else 0xFFFCD34D.toInt())
+        camInfo.text = "${si.key ?: (si.f["roll"] ?: "?")}  —  ${si.msg}"
+        camSay("✔ Scan hua! Agla sticker dikhao ya DONE dabao", true)
+    }
+
+    /* ---------- OCR ---------- */
+    private fun ocrBitmap(bmp: Bitmap, cb: (ScanItem) -> Unit) {
+        val img = InputImage.fromBitmap(bmp, 0)
+        var bc = ""
+        var tx: Text? = null
+        var pend = 2
+        fun fin() {
+            pend--
+            if (pend > 0) return
+            var text = ""
+            var f: Map<String, String> = norm(emptyMap())
+            val t = tx
+            if (t != null) { text = t.text; f = extract(t) }
+            val mf = f.toMutableMap()
+            val bcc = bc.uppercase().replace(Regex("[^A-Z0-9\\-/]"), "")
+            if (bcc.isNotEmpty() && mf["roll"].isNullOrEmpty()) mf["roll"] = bcc
+            val th = Bitmap.createScaledBitmap(bmp, 240, (240f * bmp.height / bmp.width).toInt().coerceAtLeast(1), true)
+            val bo = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 70, bo)
+            cb(ScanItem(th, bo.toByteArray(), mf, text, bcc))
+        }
+        barc.process(img).addOnCompleteListener { t ->
+            if (t.isSuccessful) bc = t.result?.firstOrNull()?.rawValue ?: ""
+            fin()
+        }
+        recog.process(img).addOnCompleteListener { t ->
+            if (t.isSuccessful) tx = t.result
+            fin()
+        }
     }
 
     /* ---------- HOME ---------- */
@@ -502,6 +871,9 @@ class MainActivity : AppCompatActivity() {
         act.addView(actionBtn("⬇", "SCAN IN", GREEN) { startScan("IN") }, lp(0, -2).apply { weight = 1f; rightMargin = dp(6) })
         act.addView(actionBtn("⬆", "SCAN OUT", ORANGE) { startScan("OUT") }, lp(0, -2).apply { weight = 1f; leftMargin = dp(6) })
         body.addView(act, lp().apply { bottomMargin = dp(14) })
+
+        val xc = card(8); xc.addView(action("📊", "Excel Report", "Stock + IN/OUT ki Excel file banao aur bhejo") { reportDialog() })
+        body.addView(xc, lp())
 
         val kr = hbox().apply { weightSum = 3f }
         kr.addView(kpi("Aaj IN", inT.toString(), GREEN)); kr.addView(kpi("Aaj OUT", outT.toString(), ORANGE))
@@ -627,13 +999,16 @@ class MainActivity : AppCompatActivity() {
     private fun renderMore() {
         moreCol.removeAllViews()
         moreCol.addView(tv("More", 22f, true).apply { setPadding(dp(4), 0, 0, dp(12)) })
+        val c0 = card()
+        addRow(c0, action("📊", "Excel Report (.xlsx)", "Summary + Stock + Movement, Share ya Save") { reportDialog() })
+        moreCol.addView(c0)
         val c1 = card()
-        addRow(c1, action("📄", "Stock CSV export", "Abhi ka stock Excel mein kholne ke liye") { exportStock() })
+        addRow(c1, action("📄", "Stock CSV export", "Abhi ka stock") { exportStock() })
         addRow(c1, action("🧾", "History CSV export", "Saari IN/OUT entries") { exportHist() })
         moreCol.addView(c1)
         val c2 = card()
         addRow(c2, action("💾", "Backup lo", "Poora data file mein save karo") {
-            pending = Store.dump(); saver.launch("nc_backup_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".json")
+            pending = Store.dump().toByteArray(); saver.launch("nc_backup_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".json")
         })
         addRow(c2, action("♻", "Restore karo", "Backup file se data wapas lao") { opener.launch(arrayOf("*/*")) })
         addRow(c2, action("↩", "Last entry undo", "Aakhri IN/OUT wapas lo") { undo() })
@@ -643,23 +1018,92 @@ class MainActivity : AppCompatActivity() {
             confirm("SAB data (stock + history) delete ho jayega. Pakka?") { Store.rolls.clear(); Store.logs.clear(); Store.save(); refresh(); toast("Sab delete ho gaya") }
         })
         moreCol.addView(c3)
-        moreCol.addView(tv("NC Stock v2.0  ·  Data sirf is phone mein save hota hai, isliye backup lete rehna.", 12f, false, SUB).apply { setPadding(dp(4), dp(6), dp(4), 0) })
+        moreCol.addView(tv("NC Stock v3.0  ·  Data sirf is phone mein save hota hai, isliye backup lete rehna.", 12f, false, SUB).apply { setPadding(dp(4), dp(6), dp(4), 0) })
         for (i in 0 until moreCol.childCount) appear(moreCol.getChildAt(i), i)
     }
 
-    /* ---------- SCAN FLOW ---------- */
-    private fun scanChooser() {
-        AlertDialog.Builder(this).setTitle("Kya karna hai?")
-            .setItems(arrayOf("⬇  Scan IN (naya roll)", "⬆  Scan OUT (roll nikalna)", "✏  Manual IN", "✏  Manual OUT")) { _, w ->
-                when (w) { 0 -> startScan("IN"); 1 -> startScan("OUT"); 2 -> manual("IN"); else -> manual("OUT") }
+    /* ---------- EXCEL REPORT ---------- */
+    private fun reportDialog() {
+        val labels = listOf("Aaj", "Pichhle 7 din", "Is mahine", "Sab (poori history)")
+        AlertDialog.Builder(this).setTitle("Report kis period ki?")
+            .setItems(arrayOf("📅  Aaj", "🗓  Pichhle 7 din", "📆  Is mahine", "📚  Sab (poori history)")) { _, w ->
+                val td = startOfDay()
+                val c = Calendar.getInstance(); c.set(Calendar.DAY_OF_MONTH, 1)
+                val from = when (w) { 0 -> td; 1 -> td - 6 * 86400000L; 2 -> startOfDay(c.timeInMillis); else -> 0L }
+                makeReport(from, labels[w])
             }.show()
     }
-    private fun startScan(m: String) {
+    private fun makeReport(from: Long, label: String) {
+        val bytes = try { Xl.build(reportSheets(from, label)) } catch (e: Exception) { toast("Report nahi ban payi"); return }
+        val name = "NC_Stock_Report_" + SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".xlsx"
+        AlertDialog.Builder(this).setTitle("Report ready ✔")
+            .setItems(arrayOf("📤  Share (WhatsApp / Email / Drive)", "💾  Phone mein save karo")) { _, w ->
+                if (w == 0) shareXlsx(bytes, name) else { pending = bytes; saver.launch(name) }
+            }.show()
+    }
+    private fun shareXlsx(bytes: ByteArray, name: String) {
+        try {
+            val dir = File(cacheDir, "reports"); dir.mkdirs()
+            val f = File(dir, name); f.writeBytes(bytes)
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+            val i = Intent(Intent.ACTION_SEND).apply {
+                type = XLSX; putExtra(Intent.EXTRA_STREAM, uri); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(i, "Excel report bhejo"))
+        } catch (e: Exception) { toast("Share nahi ho paya, Save option try karo") }
+    }
+    private fun reportSheets(from: Long, label: String): List<Xl.Sheet> {
+        val ins = Store.rolls.values.filter { it.status == "IN" }.sortedWith(compareBy({ it.gauge }, { it.width }, { it.inAt }))
+        val mv = Store.logs.filter { it.t >= from }
+        val netT = r1(ins.sumOf { it.nw }); val grT = r1(ins.sumOf { it.gw }); val lenT = r1(ins.sumOf { it.len })
+
+        val sm = Xl.Sheet("Summary", listOf(28, 16, 12, 14, 14))
+        sm.add(2, "NOVACOAT - Roll Stock Report")
+        sm.add(0, "Period", label)
+        sm.add(0, "Generated", fd(System.currentTimeMillis()))
+        sm.add(0)
+        sm.add(1, "Current Stock", "Value")
+        sm.add(0, "Rolls in stock", ins.size)
+        sm.add(0, "Net weight (kg)", netT)
+        sm.add(0, "Gross weight (kg)", grT)
+        sm.add(0, "Total length (mtr)", lenT)
+        sm.add(0)
+        sm.add(1, "Gauge", "Width", "Rolls", "Net Kg", "Meters")
+        ins.groupBy { it.gauge + "|" + it.width }.forEach { (_, v) ->
+            sm.add(0, v[0].gauge, v[0].width, v.size, r1(v.sumOf { it.nw }), r1(v.sumOf { it.len }))
+        }
+        sm.add(1, "TOTAL", "", ins.size, netT, lenT)
+        sm.add(0)
+        val inn = mv.filter { it.type == "IN" }; val outt = mv.filter { it.type == "OUT" }
+        sm.add(1, "Movement ($label)", "Rolls", "Net Kg")
+        sm.add(0, "Stock IN", inn.size, r1(inn.sumOf { it.nw }))
+        sm.add(0, "Stock OUT", outt.size, r1(outt.sumOf { it.nw }))
+
+        val st = Xl.Sheet("Stock", listOf(6, 18, 14, 14, 14, 12, 12, 18, 10))
+        st.add(1, "Sr", "Roll No", "Gauge", "Width", "Length (Mtr)", "Gross Kg", "Net Kg", "IN Date", "Age (days)")
+        val now = System.currentTimeMillis()
+        ins.forEachIndexed { i, r -> st.add(0, i + 1, r.roll, r.gauge, r.width, r.len, r.gw, r.nw, fd(r.inAt), ((now - r.inAt) / 86400000L).toInt()) }
+
+        val mo = Xl.Sheet("Movement", listOf(18, 8, 18, 14, 14, 12))
+        mo.add(1, "Date", "Type", "Roll No", "Gauge", "Width", "Net Kg")
+        mv.forEach { mo.add(0, fd(it.t), it.type, it.roll, it.gauge, it.width, it.nw) }
+        return listOf(sm, st, mo)
+    }
+
+    /* ---------- DOCUMENT SCANNER (backup option) ---------- */
+    private fun scanChooser() {
+        AlertDialog.Builder(this).setTitle("Kya karna hai?")
+            .setItems(arrayOf("⬇  Scan IN (naya roll)", "⬆  Scan OUT (roll nikalna)", "📄  Document Scanner IN (crop ke saath)",
+                "📄  Document Scanner OUT", "✏  Manual IN", "✏  Manual OUT")) { _, w ->
+                when (w) { 0 -> startScan("IN"); 1 -> startScan("OUT"); 2 -> startDocScan("IN"); 3 -> startDocScan("OUT"); 4 -> manual("IN"); else -> manual("OUT") }
+            }.show()
+    }
+    private fun startDocScan(m: String) {
         scanMode = m
         val opt = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(false).setPageLimit(20)
             .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
-            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL).build()
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_BASE).build()
         GmsDocumentScanning.getClient(opt).getStartScanIntent(this)
             .addOnSuccessListener { sender -> scanLauncher.launch(IntentSenderRequest.Builder(sender).build()) }
             .addOnFailureListener { toast("Scanner start nahi hua. Internet on karo aur Google Play Services update karo") }
@@ -672,33 +1116,15 @@ class MainActivity : AppCompatActivity() {
         showLoading("Padh raha hoon 0/${uris.size}")
         fun next(i: Int) {
             if (i >= uris.size) { hideLoading(); openReview(items); return }
-            val u = uris[i]
-            val img = try { InputImage.fromFilePath(this, u) } catch (e: Exception) { null }
-            if (img == null) { next(i + 1); return }
+            val bmp = thumb(uris[i], 900)
+            if (bmp == null) { next(i + 1); return }
             loadingTv.text = "Padh raha hoon ${i + 1}/${uris.size}"
-            barc.process(img).addOnCompleteListener { bt ->
-                val bc: String = if (bt.isSuccessful) (bt.result?.firstOrNull()?.rawValue ?: "") else ""
-                recog.process(img).addOnCompleteListener { rt ->
-                    var text = ""
-                    var f: Map<String, String> = norm(emptyMap())
-                    if (rt.isSuccessful) {
-                        val t = rt.result
-                        text = t.text
-                        val ls = ArrayList<L>()
-                        for (b in t.textBlocks) for (l in b.lines) { val bb = l.boundingBox ?: continue; ls.add(L(l.text, bb)) }
-                        f = parse(ls)
-                    }
-                    val mf = f.toMutableMap()
-                    val bcc = bc.uppercase().replace(Regex("[^A-Z0-9\\-/]"), "")
-                    if (bcc.isNotEmpty() && mf["roll"].isNullOrEmpty()) mf["roll"] = bcc
-                    items.add(ScanItem(u, thumb(u, 240), mf, text, bcc))
-                    next(i + 1)
-                }
-            }
+            ocrBitmap(bmp) { si -> items.add(si); next(i + 1) }
         }
         next(0)
     }
 
+    /* ---------- REVIEW ---------- */
     private fun matchOut(si: ScanItem): String? {
         val all = Store.rolls.values.toList()
         val r = si.f["roll"] ?: ""
@@ -814,7 +1240,7 @@ class MainActivity : AppCompatActivity() {
     private fun viewScan(si: ScanItem) {
         val ly = vbox().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
         val iv = ImageView(this).apply { adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER }
-        val big = thumb(si.uri, 1400)
+        val big = si.jpg?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
         if (big != null) iv.setImageBitmap(big)
         ly.addView(iv, lp())
         ly.addView(tv("Padha hua text:", 12f, true, SUB).apply { setPadding(0, dp(10), 0, dp(4)) })
@@ -912,19 +1338,19 @@ class MainActivity : AppCompatActivity() {
         confirm("Undo: ${l.type} – ${l.roll} ?") { Store.undo(); refresh(); toast("Undo ho gaya") }
     }
 
-    /* ---------- export ---------- */
+    /* ---------- CSV export ---------- */
     private fun q(v: Any?) = "\"" + (v?.toString() ?: "").replace("\"", "\"\"") + "\""
     private fun exportStock() {
         val a = Store.rolls.values.filter { it.status == "IN" }
         if (a.isEmpty()) { toast("Stock khali hai"); return }
-        pending = "\uFEFFRoll,Gauge,Width,Mtr,Gross,Net,IN Date\n" +
-            a.joinToString("\n") { listOf(it.roll, it.gauge, it.width, it.len, it.gw, it.nw, fd(it.inAt)).joinToString(",") { x -> q(x) } }
+        pending = ("\uFEFFRoll,Gauge,Width,Mtr,Gross,Net,IN Date\n" +
+            a.joinToString("\n") { listOf(it.roll, it.gauge, it.width, it.len, it.gw, it.nw, fd(it.inAt)).joinToString(",") { x -> q(x) } }).toByteArray()
         saver.launch("nc_stock_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".csv")
     }
     private fun exportHist() {
         if (Store.logs.isEmpty()) { toast("History khali hai"); return }
-        pending = "\uFEFFDate,Type,Roll,Gauge,Width,Net\n" +
-            Store.logs.joinToString("\n") { listOf(fd(it.t), it.type, it.roll, it.gauge, it.width, it.nw).joinToString(",") { x -> q(x) } }
+        pending = ("\uFEFFDate,Type,Roll,Gauge,Width,Net\n" +
+            Store.logs.joinToString("\n") { listOf(fd(it.t), it.type, it.roll, it.gauge, it.width, it.nw).joinToString(",") { x -> q(x) } }).toByteArray()
         saver.launch("nc_history_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".csv")
     }
 }
