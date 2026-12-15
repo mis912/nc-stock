@@ -1,44 +1,46 @@
 package com.kopl.ncstock
 
-import android.Manifest
-import android.app.AlertDialog
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.graphics.*
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.net.Uri
 import android.os.Bundle
 import android.os.Vibrator
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
-import android.util.Size
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.view.WindowManager
 import android.widget.*
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.*
-import androidx.camera.core.Camera
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
-import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
 
-/* ---------------- DATA ---------------- */
+/* ================= DATA ================= */
 class Roll(var roll: String, var gauge: String, var width: String, var len: Double, var gw: Double, var nw: Double,
            var status: String, var inAt: Long, var outAt: Long) {
     fun json(): JSONObject = JSONObject().put("roll", roll).put("gauge", gauge).put("width", width).put("len", len)
@@ -114,11 +116,10 @@ object Store {
     }
 }
 
-/* ---------------- PARSING ---------------- */
+/* ================= PARSING ================= */
 class L(val text: String, val box: Rect)
 
 val F = listOf("roll", "gauge", "width", "len", "gw", "nw")
-val LBL = mapOf("roll" to "Roll", "gauge" to "Gauge", "width" to "Width", "len" to "Mtr", "gw" to "Gross", "nw" to "Net")
 val IC = RegexOption.IGNORE_CASE
 val LB = mapOf(
     "roll" to Regex("ROLL\\s*/?\\s*(REEL)?\\s*(NO\\.?|NUMBER|#)?|REEL\\s*(NO\\.?)?", IC),
@@ -195,65 +196,63 @@ fun lev(a: String, b: String): Int {
     return p[b.length]
 }
 
-/* ---------------- OVERLAY ---------------- */
-class Overlay(c: Context) : View(c) {
-    var boxes: List<Pair<RectF, Boolean>> = emptyList()
-    var outer: RectF? = null
-    private val p = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 5f; isAntiAlias = true }
-    override fun onDraw(cv: Canvas) {
-        for ((r, ok) in boxes) {
-            p.pathEffect = null
-            p.color = if (ok) 0xFF22C55E.toInt() else 0xFFF59E0B.toInt()
-            cv.drawRoundRect(r, 8f, 8f, p)
-        }
-        val o = outer
-        if (o != null) {
-            p.color = 0xFF38BDF8.toInt()
-            p.pathEffect = DashPathEffect(floatArrayOf(24f, 14f), 0f)
-            cv.drawRoundRect(o, 16f, 16f, p)
-        }
-    }
+fun fmt(d: Double): String = String.format(Locale.US, "%.1f", d)
+fun numStr(d: Double): String = if (d == 0.0) "" else d.toString().removeSuffix(".0")
+
+class ScanItem(val uri: Uri, val bmp: Bitmap?, var f: MutableMap<String, String>, val text: String, val bc: String) {
+    var key: String? = null
+    var state = 1
+    var msg = ""
 }
 
-/* ---------------- ACTIVITY ---------------- */
+/* ================= ACTIVITY ================= */
 class MainActivity : AppCompatActivity() {
-    private val BLUE = 0xFF0B3A6B.toInt(); private val GREEN = 0xFF15803D.toInt(); private val ORANGE = 0xFFC2410C.toInt()
-    private val RED = 0xFFB91C1C.toInt(); private val GREY = 0xFF475569.toInt(); private val SLATE = 0xFF334155.toInt(); private val AMBER = 0xFFB45309.toInt()
+    private val BLUE = 0xFF0B3A6B.toInt(); private val BLUE2 = 0xFF1E6FB8.toInt()
+    private val GREEN = 0xFF16A34A.toInt(); private val ORANGE = 0xFFEA580C.toInt(); private val RED = 0xFFDC2626.toInt()
+    private val AMBER = 0xFFD97706.toInt(); private val BG = 0xFFF4F6FA.toInt(); private val TXT = 0xFF0F172A.toInt()
+    private val SUB = 0xFF64748B.toInt(); private val LINE = 0xFFE2E8F0.toInt()
 
-    private lateinit var pv: PreviewView
-    private lateinit var ov: Overlay
-    private lateinit var statusTv: TextView
-    private lateinit var chipsTv: TextView
-    private lateinit var hdr: TextView
-    private lateinit var scanV: FrameLayout
-    private lateinit var stockV: ScrollView
-    private lateinit var histV: ScrollView
+    private lateinit var homeV: ScrollView
+    private lateinit var homeCol: LinearLayout
+    private lateinit var stockV: LinearLayout
     private lateinit var stockList: LinearLayout
+    private lateinit var chipRow: LinearLayout
+    private lateinit var histV: LinearLayout
     private lateinit var histList: LinearLayout
-    private lateinit var mInB: TextView
-    private lateinit var mOutB: TextView
+    private lateinit var histChips: LinearLayout
+    private lateinit var moreV: ScrollView
+    private lateinit var moreCol: LinearLayout
     private lateinit var navs: List<TextView>
-    private var cam: Camera? = null
-    private var torchOn = false
-    private var mode = "IN"
-    @Volatile private var tab = 0
-    @Volatile private var busy = false
-    private var holdUntil = 0L
-    private var empty = 0
+    private lateinit var fab: TextView
+    private lateinit var reviewV: LinearLayout
+    private lateinit var reviewList: LinearLayout
+    private lateinit var reviewTitle: TextView
+    private lateinit var reviewSub: TextView
+    private lateinit var confirmBtn: TextView
+    private lateinit var loadingV: FrameLayout
+    private lateinit var loadingTv: TextView
+
+    private var tab = 0
+    private var scanMode = "IN"
     private var stockFilter = "IN"
+    private var histFilter = ""
     private var query = ""
+    private var stockLimit = 60
+    private var histLimit = 60
     private var pending = ""
-    private val hist = ArrayList<Map<String, String>>()
-    private val ovHist = ArrayList<String>()
-    private val cool = HashMap<String, Long>()
-    private val exec = Executors.newSingleThreadExecutor()
+    private val expanded = HashSet<String>()
+    private val reviewItems = ArrayList<ScanItem>()
     private val recog = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private val barc = BarcodeScanning.getClient()
     private var tg: ToneGenerator? = null
     private val df = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
 
-    private val perm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (ok) startCamera() else status("Camera permission do (Settings > Apps > NC Stock)", RED)
+    private val scanLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        if (res.resultCode == RESULT_OK) {
+            val r = GmsDocumentScanningResult.fromActivityResultIntent(res.data)
+            val pages = r?.pages
+            if (pages != null && pages.isNotEmpty()) processPages(pages.map { it.imageUri })
+        }
     }
     private val saver = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { u ->
         if (u != null) { contentResolver.openOutputStream(u)?.use { it.write(pending.toByteArray()) }; toast("File save ho gayi") }
@@ -269,284 +268,591 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /* ---------- helpers ---------- */
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
-    private fun rounded(c: Int, r: Int = 12) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+    private fun rounded(c: Int, r: Int = 14) = GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
+    private fun oval(c: Int) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(c) }
+    private fun lp(w: Int = -1, h: Int = -2) = LinearLayout.LayoutParams(w, h)
+    private fun vbox() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun hbox() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private fun fd(t: Long) = if (t == 0L) "-" else df.format(Date(t))
-    private fun numStr(d: Double) = if (d == 0.0) "" else d.toString().removeSuffix(".0")
-    private fun tv(t: String, size: Float = 14f, bold: Boolean = false, color: Int = 0xFF0F172A.toInt()) =
+    private fun tv(t: String, size: Float = 14f, bold: Boolean = false, color: Int = TXT) =
         TextView(this).apply { text = t; textSize = size; setTextColor(color); if (bold) setTypeface(null, Typeface.BOLD) }
-    private fun card() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(12)); background = rounded(Color.WHITE, 14)
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+    private fun card(pad: Int = 14) = vbox().apply {
+        setPadding(dp(pad), dp(pad), dp(pad), dp(pad)); background = rounded(Color.WHITE); elevation = dp(2).toFloat()
+        layoutParams = lp().apply { setMargins(0, 0, 0, dp(12)) }
     }
-    private fun btn(t: String, c: Int, click: () -> Unit) = TextView(this).apply {
-        text = t; gravity = Gravity.CENTER; setTextColor(Color.WHITE); textSize = 14f; setTypeface(null, Typeface.BOLD)
-        setPadding(dp(8), dp(12), dp(8), dp(12)); background = rounded(c, 10); setOnClickListener { click() }
-        layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
-    }
+    private fun divider() = View(this).apply { setBackgroundColor(LINE); layoutParams = lp(-1, dp(1)) }
+    private fun addRow(c: LinearLayout, v: View) { if (c.childCount > 0) c.addView(divider()); c.addView(v) }
     private fun confirm(msg: String, ok: () -> Unit) {
         AlertDialog.Builder(this).setMessage(msg).setPositiveButton("Haan") { _, _ -> ok() }.setNegativeButton("Nahi", null).show()
     }
+    private fun press(v: View) {
+        v.setOnTouchListener { x, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> x.animate().scaleX(.96f).scaleY(.96f).setDuration(90).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> x.animate().scaleX(1f).scaleY(1f).setDuration(130).start()
+            }
+            false
+        }
+    }
+    private fun appear(v: View, i: Int) {
+        v.alpha = 0f; v.translationY = dp(18).toFloat()
+        v.animate().alpha(1f).translationY(0f).setStartDelay(minOf(i * 30L, 300L)).setDuration(240).start()
+    }
+    private fun countUp(t: TextView, to: Double, f: (Double) -> String) {
+        val a = ValueAnimator.ofFloat(0f, 1f); a.duration = 700
+        a.addUpdateListener { t.text = f(to * (it.animatedValue as Float)) }
+        a.start()
+    }
+    private fun chip(t: String, sel: Boolean, click: () -> Unit) = tv(t, 13f, true, if (sel) Color.WHITE else SUB).apply {
+        background = rounded(if (sel) BLUE else Color.WHITE, 20); setPadding(dp(16), dp(8), dp(16), dp(8))
+        setOnClickListener { click() }; press(this); layoutParams = lp(-2, -2).apply { rightMargin = dp(8) }
+    }
+    private fun emptyState(icon: String, text: String): View {
+        val b = vbox().apply { gravity = Gravity.CENTER; setPadding(0, dp(40), 0, dp(40)) }
+        b.addView(tv(icon, 44f).apply { gravity = Gravity.CENTER }, lp())
+        b.addView(tv(text, 14f, false, SUB).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) }, lp())
+        return b
+    }
+    private fun startOfDay(t: Long = System.currentTimeMillis()): Long {
+        val c = Calendar.getInstance(); c.timeInMillis = t
+        c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0); c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
+        return c.timeInMillis
+    }
+    private fun dayLabel(t: Long): String {
+        val d = startOfDay(t); val td = startOfDay()
+        return if (d == td) "Aaj" else if (d == td - 86400000L) "Kal" else SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(t))
+    }
+    @Suppress("DEPRECATION")
+    private fun feedback(ok: Boolean) {
+        try { tg?.startTone(if (ok) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_NACK, if (ok) 150 else 300) } catch (e: Exception) {}
+        try { val vb = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator; vb.vibrate(if (ok) 50L else 200L) } catch (e: Exception) {}
+    }
+    private fun thumb(u: Uri, max: Int): Bitmap? {
+        return try {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o) }
+            var s = 1
+            while (o.outWidth / s > max * 2 || o.outHeight / s > max * 2) s *= 2
+            val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+            contentResolver.openInputStream(u)?.use { BitmapFactory.decodeStream(it, null, o2) }
+        } catch (e: Exception) { null }
+    }
 
+    /* ---------- lifecycle ---------- */
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         Store.load(this)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = BLUE
         try { tg = ToneGenerator(AudioManager.STREAM_MUSIC, 90) } catch (e: Exception) {}
-        buildUi(); setMode("IN"); stats()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startCamera()
-        else perm.launch(Manifest.permission.CAMERA)
+        buildUi()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (reviewV.visibility == View.VISIBLE) closeReview()
+                else if (tab != 0) showTab(0)
+                else finish()
+            }
+        })
     }
 
-    /* ---------- UI ---------- */
+    /* ---------- UI build ---------- */
     private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xFFF1F5F9.toInt()) }
-        hdr = tv("", 16f, true, Color.WHITE).apply { setPadding(dp(14), dp(12), dp(14), dp(12)); setBackgroundColor(BLUE) }
-        root.addView(hdr, LinearLayout.LayoutParams(-1, -2))
+        val rootF = FrameLayout(this).apply { setBackgroundColor(BG) }
+        val col = vbox()
+        rootF.addView(col, FrameLayout.LayoutParams(-1, -1))
         val content = FrameLayout(this)
-        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        col.addView(content, lp(-1, 0).apply { weight = 1f })
 
-        // scan
-        scanV = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        pv = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
-        ov = Overlay(this)
-        scanV.addView(pv, FrameLayout.LayoutParams(-1, -1)); scanV.addView(ov, FrameLayout.LayoutParams(-1, -1))
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), 0) }
-        mInB = btn("⬇ IN", GREY) { setMode("IN") }; mOutB = btn("⬆ OUT", GREY) { setMode("OUT") }
-        top.addView(mInB); top.addView(mOutB)
-        scanV.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        val bot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xCC000000.toInt()); setPadding(dp(10), dp(10), dp(10), dp(8)) }
-        statusTv = tv("Camera start ho raha hai...", 15f, true, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(10), dp(8), dp(10)); background = rounded(SLATE) }
-        chipsTv = tv("", 12f, false, Color.WHITE).apply { setPadding(dp(4), dp(8), dp(4), dp(8)) }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(btn("↩ Undo", 0x44FFFFFF) { undo() }); row.addView(btn("🔦 Torch", 0x44FFFFFF) { torch() }); row.addView(btn("✏ Manual", 0x44FFFFFF) { manual() })
-        bot.addView(statusTv, LinearLayout.LayoutParams(-1, -2)); bot.addView(chipsTv, LinearLayout.LayoutParams(-1, -2)); bot.addView(row, LinearLayout.LayoutParams(-1, -2))
-        scanV.addView(bot, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-        content.addView(scanV, FrameLayout.LayoutParams(-1, -1))
+        homeCol = vbox()
+        homeV = ScrollView(this).apply { addView(homeCol); isVerticalScrollBarEnabled = false }
 
-        // stock
-        val sRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        stockV = vbox().apply { setPadding(dp(14), dp(14), dp(14), 0) }
         val search = EditText(this).apply {
-            hint = "Search roll / gauge / width"; background = rounded(Color.WHITE, 10); setPadding(dp(12), dp(10), dp(12), dp(10)); isSingleLine = true
+            hint = "🔍  Roll / gauge / width search"; isSingleLine = true; textSize = 15f
+            setPadding(dp(16), dp(12), dp(16), dp(12)); background = rounded(Color.WHITE, 14); elevation = dp(1).toFloat()
             addTextChangedListener(object : TextWatcher {
-                override fun afterTextChanged(s: Editable?) { query = s.toString().trim().uppercase(); renderStock() }
+                override fun afterTextChanged(s: Editable?) { query = s.toString().trim().uppercase(); stockLimit = 60; renderStock() }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
         }
-        val frow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        frow.addView(btn("Stock (IN)", GREEN) { stockFilter = "IN"; renderStock() })
-        frow.addView(btn("Nikle (OUT)", ORANGE) { stockFilter = "OUT"; renderStock() })
-        frow.addView(btn("Sab", GREY) { stockFilter = ""; renderStock() })
-        stockList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        sRoot.addView(search, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
-        sRoot.addView(frow); sRoot.addView(stockList)
-        stockV = ScrollView(this).apply { addView(sRoot) }
-        content.addView(stockV, FrameLayout.LayoutParams(-1, -1))
+        chipRow = hbox().apply { setPadding(0, dp(10), 0, dp(10)) }
+        stockList = vbox().apply { setPadding(0, 0, 0, dp(100)) }
+        stockV.addView(search, lp()); stockV.addView(chipRow, lp())
+        stockV.addView(ScrollView(this).apply { addView(stockList); isVerticalScrollBarEnabled = false }, lp(-1, 0).apply { weight = 1f })
 
-        // history
-        val hRoot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        val h1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        h1.addView(btn("Stock CSV", GREY) { exportStock() }); h1.addView(btn("History CSV", GREY) { exportHist() })
-        val h2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        h2.addView(btn("💾 Backup", BLUE) { pending = Store.dump(); saver.launch("nc_backup_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".json") })
-        h2.addView(btn("♻ Restore", BLUE) { opener.launch(arrayOf("*/*")) })
-        val h3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        h3.addView(btn("Sab Data Delete", RED) { confirm("SAB data (stock + history) delete ho jayega. Pakka?") { Store.rolls.clear(); Store.logs.clear(); Store.save(); refresh(); toast("Sab delete ho gaya") } })
-        histList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        hRoot.addView(h1); hRoot.addView(h2); hRoot.addView(h3); hRoot.addView(histList)
-        histV = ScrollView(this).apply { addView(hRoot) }
-        content.addView(histV, FrameLayout.LayoutParams(-1, -1))
+        histV = vbox().apply { setPadding(dp(14), dp(14), dp(14), 0) }
+        histChips = hbox().apply { setPadding(0, 0, 0, dp(10)) }
+        histList = vbox().apply { setPadding(0, 0, 0, dp(100)) }
+        histV.addView(histChips, lp())
+        histV.addView(ScrollView(this).apply { addView(histList); isVerticalScrollBarEnabled = false }, lp(-1, 0).apply { weight = 1f })
 
-        // nav
-        val nav = LinearLayout(this).apply { setBackgroundColor(Color.WHITE) }
-        navs = listOf("📷 Scan", "📦 Stock", "🕘 History").mapIndexed { i, t ->
-            TextView(this).apply { text = t; gravity = Gravity.CENTER; textSize = 14f; setPadding(0, dp(14), 0, dp(14)); setOnClickListener { showTab(i) } }
+        moreCol = vbox().apply { setPadding(dp(14), dp(14), dp(14), dp(30)) }
+        moreV = ScrollView(this).apply { addView(moreCol); isVerticalScrollBarEnabled = false }
+
+        for (v in listOf<View>(homeV, stockV, histV, moreV)) content.addView(v, FrameLayout.LayoutParams(-1, -1))
+
+        fab = tv("📷", 26f).apply {
+            gravity = Gravity.CENTER; background = oval(BLUE); elevation = dp(8).toFloat()
+            setOnClickListener { scanChooser() }; press(this)
         }
-        navs.forEach { nav.addView(it, LinearLayout.LayoutParams(0, -2, 1f)) }
-        root.addView(nav, LinearLayout.LayoutParams(-1, -2))
-        setContentView(root)
+        content.addView(fab, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(18), dp(18)) })
+
+        val nav = hbox().apply { setBackgroundColor(Color.WHITE); elevation = dp(10).toFloat(); setPadding(dp(6), dp(6), dp(6), dp(6)) }
+        navs = listOf("🏠\nHome", "📦\nStock", "🕘\nHistory", "⚙\nMore").mapIndexed { i, t ->
+            TextView(this).apply { text = t; gravity = Gravity.CENTER; textSize = 12f; setPadding(0, dp(8), 0, dp(8)); setOnClickListener { showTab(i) } }
+        }
+        navs.forEach { nav.addView(it, lp(0, -2).apply { weight = 1f; setMargins(dp(3), 0, dp(3), 0) }) }
+        col.addView(nav, lp())
+
+        // review overlay
+        reviewV = vbox().apply { setBackgroundColor(BG); visibility = View.GONE; isClickable = true }
+        val rh = hbox().apply { setBackgroundColor(BLUE); setPadding(dp(8), dp(12), dp(16), dp(12)) }
+        rh.addView(tv("✕", 20f, true, Color.WHITE).apply { setPadding(dp(14), dp(6), dp(14), dp(6)); setOnClickListener { closeReview() } })
+        val tb = vbox()
+        reviewTitle = tv("", 17f, true, Color.WHITE); reviewSub = tv("", 12f, false, 0xCCFFFFFF.toInt())
+        tb.addView(reviewTitle); tb.addView(reviewSub)
+        rh.addView(tb)
+        reviewList = vbox().apply { setPadding(dp(14), dp(14), dp(14), dp(14)) }
+        val bb = vbox().apply { setBackgroundColor(Color.WHITE); elevation = dp(10).toFloat(); setPadding(dp(14), dp(10), dp(14), dp(10)) }
+        val more = tv("＋ Aur scan karo", 14f, true, BLUE).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(10)); setOnClickListener { startScan(scanMode) } }
+        confirmBtn = tv("", 16f, true, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, dp(15), 0, dp(15)); setOnClickListener { confirmReview() }; press(this) }
+        bb.addView(more, lp()); bb.addView(confirmBtn, lp())
+        reviewV.addView(rh, lp())
+        reviewV.addView(ScrollView(this).apply { addView(reviewList) }, lp(-1, 0).apply { weight = 1f })
+        reviewV.addView(bb, lp())
+        rootF.addView(reviewV, FrameLayout.LayoutParams(-1, -1))
+
+        // loading overlay
+        loadingV = FrameLayout(this).apply { setBackgroundColor(0xCC0B3A6B.toInt()); visibility = View.GONE; isClickable = true }
+        val lb = vbox().apply { gravity = Gravity.CENTER }
+        lb.addView(ProgressBar(this))
+        loadingTv = tv("", 15f, true, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, dp(14), 0, 0) }
+        lb.addView(loadingTv, lp())
+        loadingV.addView(lb, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        rootF.addView(loadingV, FrameLayout.LayoutParams(-1, -1))
+
+        setContentView(rootF)
         showTab(0)
     }
 
     private fun showTab(i: Int) {
         tab = i
-        scanV.visibility = if (i == 0) View.VISIBLE else View.GONE
-        stockV.visibility = if (i == 1) View.VISIBLE else View.GONE
-        histV.visibility = if (i == 2) View.VISIBLE else View.GONE
-        navs.forEachIndexed { n, t -> t.setTextColor(if (n == i) BLUE else GREY); t.setTypeface(null, if (n == i) Typeface.BOLD else Typeface.NORMAL) }
+        val all = listOf<View>(homeV, stockV, histV, moreV)
+        all.forEachIndexed { n, v -> v.visibility = if (n == i) View.VISIBLE else View.GONE }
+        navs.forEachIndexed { n, t ->
+            t.setTextColor(if (n == i) BLUE else SUB)
+            t.setTypeface(null, if (n == i) Typeface.BOLD else Typeface.NORMAL)
+            t.background = if (n == i) rounded(0xFFE6EEF8.toInt(), 12) else null
+        }
+        val v = all[i]; v.alpha = 0f; v.animate().alpha(1f).setDuration(180).start()
+        fab.visibility = if (i == 3) View.GONE else View.VISIBLE
         refresh()
     }
-    private fun refresh() { stats(); if (tab == 1) renderStock(); if (tab == 2) renderHist() }
-    private fun stats() {
-        val a = Store.rolls.values.filter { it.status == "IN" }
-        val kg = a.sumOf { it.nw }
-        hdr.text = "NOVACOAT Stock   •   ${a.size} rolls · ${kg.toInt()} kg"
-    }
-    private fun setMode(m: String) {
-        mode = m; hist.clear(); ovHist.clear(); cool.clear()
-        mInB.background = rounded(if (m == "IN") GREEN else 0x99000000.toInt(), 10)
-        mOutB.background = rounded(if (m == "OUT") ORANGE else 0x99000000.toInt(), 10)
-        status(if (m == "IN") "IN mode: sticker saamne rakho" else "OUT mode: roll ka sticker saamne rakho")
-    }
-    private fun status(m: String, c: Int = SLATE, hold: Long = 0) {
-        val now = System.currentTimeMillis()
-        if (hold == 0L && now < holdUntil) return
-        if (hold > 0) holdUntil = now + hold
-        statusTv.text = m; statusTv.background = rounded(c)
-    }
-    private fun feedback(ok: Boolean) {
-        try { tg?.startTone(if (ok) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_NACK, if (ok) 150 else 300) } catch (e: Exception) {}
-        try { val vb = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator; vb.vibrate(if (ok) 50L else 200L) } catch (e: Exception) {}
+    private fun refresh() {
+        when (tab) { 0 -> renderHome(); 1 -> renderStock(); 2 -> renderHist(); 3 -> renderMore() }
     }
 
-    /* ---------- CAMERA ---------- */
-    private fun startCamera() {
-        val fut = ProcessCameraProvider.getInstance(this)
-        fut.addListener({
-            val prov = fut.get()
-            val pre = Preview.Builder().setTargetAspectRatio(AspectRatio.RATIO_4_3).build().also { it.setSurfaceProvider(pv.surfaceProvider) }
-            val an = ImageAnalysis.Builder().setTargetResolution(Size(960, 1280))
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-            an.setAnalyzer(exec) { px -> analyze(px) }
-            prov.unbindAll()
-            cam = prov.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, pre, an)
-            status("Tayyar hai ✔ sticker dikhao")
-        }, ContextCompat.getMainExecutor(this))
+    /* ---------- HOME ---------- */
+    private fun actionBtn(icon: String, text: String, c: Int, click: () -> Unit): View {
+        val b = vbox().apply { gravity = Gravity.CENTER; background = rounded(c, 16); setPadding(0, dp(16), 0, dp(16)); elevation = dp(3).toFloat(); setOnClickListener { click() } }
+        b.addView(tv(icon, 24f, true, Color.WHITE).apply { gravity = Gravity.CENTER }, lp())
+        b.addView(tv(text, 14f, true, Color.WHITE).apply { gravity = Gravity.CENTER }, lp())
+        press(b); return b
     }
-    private fun torch() {
-        val c = cam ?: return
-        torchOn = !torchOn; c.cameraControl.enableTorch(torchOn)
+    private fun kpi(label: String, value: String, c: Int): View {
+        val k = card(12).apply { layoutParams = lp(0, -2).apply { weight = 1f; setMargins(dp(4), 0, dp(4), dp(12)) } }
+        k.addView(tv(value, 22f, true, c)); k.addView(tv(label, 11f, false, SUB)); return k
+    }
+    private fun logRow(l: Entry): View {
+        val r = hbox().apply { setPadding(0, dp(9), 0, dp(9)); setOnClickListener { rollDialog(l.roll) } }
+        r.addView(tv(if (l.type == "IN") "↓" else "↑", 18f, true, Color.WHITE).apply { gravity = Gravity.CENTER; background = oval(if (l.type == "IN") GREEN else ORANGE) }, lp(dp(38), dp(38)).apply { rightMargin = dp(12) })
+        val mid = vbox(); mid.addView(tv(l.roll, 15f, true)); mid.addView(tv("${l.gauge} | ${l.width}", 12f, false, SUB))
+        r.addView(mid, lp(0, -2).apply { weight = 1f })
+        val right = vbox().apply { gravity = Gravity.END }
+        right.addView(tv("${numStr(l.nw)} kg", 14f, true)); right.addView(tv(fd(l.t), 11f, false, SUB))
+        r.addView(right); return r
+    }
+    private fun renderHome() {
+        homeCol.removeAllViews()
+        val ins = Store.rolls.values.filter { it.status == "IN" }
+        val kg = ins.sumOf { it.nw }; val mtr = ins.sumOf { it.len }
+        val t0 = startOfDay()
+        val inT = Store.logs.count { it.type == "IN" && it.t >= t0 }
+        val outT = Store.logs.count { it.type == "OUT" && it.t >= t0 }
+        val hero = vbox().apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(BLUE, BLUE2)).apply {
+                val r = dp(28).toFloat(); cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, r, r, r, r)
+            }
+            setPadding(dp(20), dp(22), dp(20), dp(26))
+        }
+        hero.addView(tv("NOVACOAT", 12f, true, 0xB3FFFFFF.toInt()))
+        hero.addView(tv("Roll Stock Manager", 22f, true, Color.WHITE))
+        val big = tv("0 kg", 36f, true, Color.WHITE).apply { setPadding(0, dp(18), 0, 0) }
+        hero.addView(big)
+        hero.addView(tv("${ins.size} rolls stock mein  ·  ${mtr.toInt()} mtr", 13f, false, 0xCCFFFFFF.toInt()))
+        homeCol.addView(hero, lp())
+        countUp(big, kg) { "${it.toInt()} kg" }
+
+        val body = vbox().apply { setPadding(dp(14), dp(16), dp(14), dp(100)) }
+        homeCol.addView(body, lp())
+        val act = hbox()
+        act.addView(actionBtn("⬇", "SCAN IN", GREEN) { startScan("IN") }, lp(0, -2).apply { weight = 1f; rightMargin = dp(6) })
+        act.addView(actionBtn("⬆", "SCAN OUT", ORANGE) { startScan("OUT") }, lp(0, -2).apply { weight = 1f; leftMargin = dp(6) })
+        body.addView(act, lp().apply { bottomMargin = dp(14) })
+
+        val kr = hbox().apply { weightSum = 3f }
+        kr.addView(kpi("Aaj IN", inT.toString(), GREEN)); kr.addView(kpi("Aaj OUT", outT.toString(), ORANGE))
+        kr.addView(kpi("Gauge types", ins.map { it.gauge + it.width }.toSet().size.toString(), BLUE))
+        body.addView(kr, lp())
+
+        if (ins.isNotEmpty()) {
+            val gc = card(); gc.addView(tv("Stock by Gauge (kg)", 15f, true).apply { setPadding(0, 0, 0, dp(8)) })
+            val g = ins.groupBy { it.gauge }.map { Pair(it.key, it.value.sumOf { r -> r.nw }) }.sortedByDescending { it.second }.take(6)
+            val mx = g[0].second
+            for ((k, v) in g) {
+                val row = hbox().apply { setPadding(0, dp(5), 0, dp(5)) }
+                row.addView(tv(k, 12f, true, SUB), lp(dp(84), -2))
+                val bar = LinearLayout(this).apply { weightSum = 1f }
+                val fr = maxOf((v / mx).toFloat(), 0.04f)
+                bar.addView(View(this).apply { background = rounded(BLUE2, 5) }, LinearLayout.LayoutParams(0, dp(10), fr))
+                row.addView(bar, lp(0, -2).apply { weight = 1f })
+                row.addView(tv(" ${v.toInt()}", 12f, true).apply { setPadding(dp(8), 0, 0, 0) })
+                gc.addView(row)
+            }
+            body.addView(gc, lp())
+        }
+
+        val rc = card()
+        val hd = hbox()
+        hd.addView(tv("Recent Activity", 15f, true), lp(0, -2).apply { weight = 1f })
+        hd.addView(tv("Sab ›", 13f, true, BLUE).apply { setOnClickListener { showTab(2) } })
+        rc.addView(hd, lp())
+        if (Store.logs.isEmpty()) rc.addView(emptyState("📦", "Abhi koi entry nahi.\nNeeche 📷 se pehla roll scan karo"))
+        else Store.logs.take(6).forEach { addRow(rc, logRow(it)) }
+        body.addView(rc, lp())
+        for (i in 0 until body.childCount) appear(body.getChildAt(i), i)
     }
 
-    @androidx.annotation.OptIn(ExperimentalGetImage::class)
-    private fun analyze(px: ImageProxy) {
-        val media = px.image
-        if (media == null || busy || tab != 0) { px.close(); return }
-        busy = true
-        val rot = px.imageInfo.rotationDegrees
-        val iw = if (rot % 180 == 0) px.width else px.height
-        val ih = if (rot % 180 == 0) px.height else px.width
-        val img = InputImage.fromMediaImage(media, rot)
-        barc.process(img).addOnCompleteListener { bt ->
-            val bc: String = if (bt.isSuccessful) (bt.result?.firstOrNull()?.rawValue ?: "") else ""
-            recog.process(img).addOnCompleteListener { rt ->
-                try { if (rt.isSuccessful) onFrame(rt.result, bc, iw, ih) } catch (e: Exception) {}
-                busy = false; px.close()
+    /* ---------- STOCK ---------- */
+    private fun rollRow(r: Roll): View {
+        val row = hbox().apply { setPadding(0, dp(10), 0, dp(10)); setOnClickListener { rollDialog(r.roll) } }
+        val mid = vbox()
+        val top = hbox()
+        top.addView(tv(r.roll, 15f, true))
+        top.addView(tv(r.status, 10f, true, if (r.status == "IN") GREEN else ORANGE).apply {
+            setPadding(dp(8), dp(2), dp(8), dp(2)); background = rounded(((if (r.status == "IN") GREEN else ORANGE) and 0xFFFFFF) or 0x22000000, 8)
+        }, lp(-2, -2).apply { leftMargin = dp(8) })
+        mid.addView(top); mid.addView(tv("${r.gauge} | ${r.width}", 12f, false, SUB))
+        row.addView(mid, lp(0, -2).apply { weight = 1f })
+        val right = vbox().apply { gravity = Gravity.END }
+        right.addView(tv("${numStr(r.nw)} kg", 14f, true))
+        right.addView(tv("${numStr(r.len)} m · ${fd(if (r.status == "OUT") r.outAt else r.inAt)}", 11f, false, SUB))
+        row.addView(right); return row
+    }
+    private fun renderStock() {
+        chipRow.removeAllViews()
+        listOf("IN" to "Stock (IN)", "OUT" to "Nikle (OUT)", "" to "Sab").forEach { (k, l) ->
+            chipRow.addView(chip(l, stockFilter == k) { stockFilter = k; stockLimit = 60; renderStock() })
+        }
+        stockList.removeAllViews()
+        val a = Store.rolls.values.filter {
+            (stockFilter == "" || it.status == stockFilter) && (query.isEmpty() || (it.roll + " " + it.gauge + " " + it.width).uppercase().contains(query))
+        }
+        val sc = card()
+        sc.addView(tv("${a.size} rolls", 18f, true))
+        sc.addView(tv("${fmt(a.sumOf { it.nw })} kg  ·  ${a.sumOf { it.len }.toInt()} mtr", 13f, false, SUB))
+        stockList.addView(sc); appear(sc, 0)
+        if (a.isEmpty()) { stockList.addView(emptyState("📦", "Koi roll nahi mila")); return }
+        if (stockFilter == "IN") {
+            var idx = 1
+            for ((k, v) in a.groupBy { it.gauge + " | " + it.width }.toSortedMap()) {
+                val c = card(0)
+                val head = hbox().apply { setPadding(dp(14), dp(14), dp(14), dp(14)) }
+                val left = vbox(); left.addView(tv(k, 15f, true, BLUE)); left.addView(tv("${v.size} rolls", 12f, false, SUB))
+                head.addView(left, lp(0, -2).apply { weight = 1f })
+                head.addView(tv("${fmt(v.sumOf { it.nw })} kg", 14f, true))
+                val arrow = tv(if (k in expanded) "  ▴" else "  ▾", 14f, true, SUB); head.addView(arrow)
+                val bodyV = vbox().apply { setPadding(dp(14), 0, dp(14), dp(6)) }
+                fun fill() { if (bodyV.childCount == 0) v.sortedBy { it.inAt }.forEach { addRow(bodyV, rollRow(it)) } }
+                if (k in expanded) fill() else bodyV.visibility = View.GONE
+                head.setOnClickListener {
+                    if (k in expanded) { expanded.remove(k); bodyV.visibility = View.GONE; arrow.text = "  ▾" }
+                    else { expanded.add(k); fill(); bodyV.visibility = View.VISIBLE; arrow.text = "  ▴" }
+                }
+                press(head)
+                c.addView(head, lp()); c.addView(bodyV, lp())
+                stockList.addView(c); appear(c, idx++)
+            }
+        } else {
+            val c = card(10)
+            a.sortedByDescending { if (it.status == "OUT") it.outAt else it.inAt }.take(stockLimit).forEach { addRow(c, rollRow(it)) }
+            stockList.addView(c)
+            if (a.size > stockLimit) stockList.addView(chip("Aur dikhao (${a.size - stockLimit})", true) { stockLimit += 60; renderStock() })
+        }
+    }
+
+    /* ---------- HISTORY ---------- */
+    private fun renderHist() {
+        histChips.removeAllViews()
+        listOf("" to "Sab", "IN" to "IN", "OUT" to "OUT").forEach { (k, l) ->
+            histChips.addView(chip(l, histFilter == k) { histFilter = k; histLimit = 60; renderHist() })
+        }
+        histList.removeAllViews()
+        val a = Store.logs.filter { histFilter == "" || it.type == histFilter }
+        if (a.isEmpty()) { histList.addView(emptyState("🕘", "Abhi koi history nahi")); return }
+        var last = -1L; var cur: LinearLayout? = null
+        for (l in a.take(histLimit)) {
+            val d = startOfDay(l.t)
+            if (d != last) {
+                last = d
+                histList.addView(tv(dayLabel(l.t), 13f, true, SUB).apply { setPadding(dp(4), dp(10), 0, dp(6)) })
+                val cc = card(8); histList.addView(cc); cur = cc
+            }
+            cur?.let { addRow(it, logRow(l)) }
+        }
+        if (a.size > histLimit) histList.addView(chip("Aur dikhao (${a.size - histLimit})", true) { histLimit += 60; renderHist() })
+    }
+
+    /* ---------- MORE ---------- */
+    private fun action(icon: String, title: String, sub: String, click: () -> Unit): View {
+        val r = hbox().apply { setPadding(0, dp(12), 0, dp(12)); setOnClickListener { click() } }
+        r.addView(tv(icon, 22f), lp(dp(40), -2))
+        val m = vbox(); m.addView(tv(title, 15f, true)); m.addView(tv(sub, 12f, false, SUB))
+        r.addView(m, lp(0, -2).apply { weight = 1f }); r.addView(tv("›", 22f, false, SUB))
+        press(r); return r
+    }
+    private fun renderMore() {
+        moreCol.removeAllViews()
+        moreCol.addView(tv("More", 22f, true).apply { setPadding(dp(4), 0, 0, dp(12)) })
+        val c1 = card()
+        addRow(c1, action("📄", "Stock CSV export", "Abhi ka stock Excel mein kholne ke liye") { exportStock() })
+        addRow(c1, action("🧾", "History CSV export", "Saari IN/OUT entries") { exportHist() })
+        moreCol.addView(c1)
+        val c2 = card()
+        addRow(c2, action("💾", "Backup lo", "Poora data file mein save karo") {
+            pending = Store.dump(); saver.launch("nc_backup_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".json")
+        })
+        addRow(c2, action("♻", "Restore karo", "Backup file se data wapas lao") { opener.launch(arrayOf("*/*")) })
+        addRow(c2, action("↩", "Last entry undo", "Aakhri IN/OUT wapas lo") { undo() })
+        moreCol.addView(c2)
+        val c3 = card()
+        addRow(c3, action("🗑", "Sab data delete", "Stock aur history dono hat jayenge") {
+            confirm("SAB data (stock + history) delete ho jayega. Pakka?") { Store.rolls.clear(); Store.logs.clear(); Store.save(); refresh(); toast("Sab delete ho gaya") }
+        })
+        moreCol.addView(c3)
+        moreCol.addView(tv("NC Stock v2.0  ·  Data sirf is phone mein save hota hai, isliye backup lete rehna.", 12f, false, SUB).apply { setPadding(dp(4), dp(6), dp(4), 0) })
+        for (i in 0 until moreCol.childCount) appear(moreCol.getChildAt(i), i)
+    }
+
+    /* ---------- SCAN FLOW ---------- */
+    private fun scanChooser() {
+        AlertDialog.Builder(this).setTitle("Kya karna hai?")
+            .setItems(arrayOf("⬇  Scan IN (naya roll)", "⬆  Scan OUT (roll nikalna)", "✏  Manual IN", "✏  Manual OUT")) { _, w ->
+                when (w) { 0 -> startScan("IN"); 1 -> startScan("OUT"); 2 -> manual("IN"); else -> manual("OUT") }
+            }.show()
+    }
+    private fun startScan(m: String) {
+        scanMode = m
+        val opt = GmsDocumentScannerOptions.Builder()
+            .setGalleryImportAllowed(false).setPageLimit(20)
+            .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL).build()
+        GmsDocumentScanning.getClient(opt).getStartScanIntent(this)
+            .addOnSuccessListener { sender -> scanLauncher.launch(IntentSenderRequest.Builder(sender).build()) }
+            .addOnFailureListener { toast("Scanner start nahi hua. Internet on karo aur Google Play Services update karo") }
+    }
+    private fun showLoading(m: String) { loadingTv.text = m; loadingV.visibility = View.VISIBLE }
+    private fun hideLoading() { loadingV.visibility = View.GONE }
+
+    private fun processPages(uris: List<Uri>) {
+        val items = ArrayList<ScanItem>()
+        showLoading("Padh raha hoon 0/${uris.size}")
+        fun next(i: Int) {
+            if (i >= uris.size) { hideLoading(); openReview(items); return }
+            val u = uris[i]
+            val img = try { InputImage.fromFilePath(this, u) } catch (e: Exception) { null }
+            if (img == null) { next(i + 1); return }
+            loadingTv.text = "Padh raha hoon ${i + 1}/${uris.size}"
+            barc.process(img).addOnCompleteListener { bt ->
+                val bc: String = if (bt.isSuccessful) (bt.result?.firstOrNull()?.rawValue ?: "") else ""
+                recog.process(img).addOnCompleteListener { rt ->
+                    var text = ""
+                    var f: Map<String, String> = norm(emptyMap())
+                    if (rt.isSuccessful) {
+                        val t = rt.result
+                        text = t.text
+                        val ls = ArrayList<L>()
+                        for (b in t.textBlocks) for (l in b.lines) { val bb = l.boundingBox ?: continue; ls.add(L(l.text, bb)) }
+                        f = parse(ls)
+                    }
+                    val mf = f.toMutableMap()
+                    val bcc = bc.uppercase().replace(Regex("[^A-Z0-9\\-/]"), "")
+                    if (bcc.isNotEmpty() && mf["roll"].isNullOrEmpty()) mf["roll"] = bcc
+                    items.add(ScanItem(u, thumb(u, 240), mf, text, bcc))
+                    next(i + 1)
+                }
+            }
+        }
+        next(0)
+    }
+
+    private fun matchOut(si: ScanItem): String? {
+        val all = Store.rolls.values.toList()
+        val r = si.f["roll"] ?: ""
+        if (r.isNotEmpty() && Store.rolls.containsKey(r)) return r
+        if (si.bc.isNotEmpty() && Store.rolls.containsKey(si.bc)) return si.bc
+        val flat = si.text.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        val hit = all.filter { val q = it.roll.replace(Regex("[^A-Z0-9]"), ""); q.length >= 4 && flat.contains(q) }
+        val hin = hit.filter { it.status == "IN" }
+        if (hin.size == 1) return hin[0].roll
+        if (hit.size == 1) return hit[0].roll
+        if (r.length >= 5) { val cd = all.filter { it.roll.length >= 5 && lev(it.roll, r) <= 1 }; if (cd.size == 1) return cd[0].roll }
+        return null
+    }
+    private fun missing(f: Map<String, String>): String {
+        val m = ArrayList<String>()
+        if ((f["roll"] ?: "").length < 3) m.add("Roll")
+        if ((f["gauge"] ?: "").isEmpty()) m.add("Gauge")
+        if ((f["width"] ?: "").isEmpty()) m.add("Width")
+        val nw = f["nw"]?.toDoubleOrNull() ?: 0.0; val gw = f["gw"]?.toDoubleOrNull() ?: 0.0
+        if (nw <= 0) m.add("Net")
+        if (gw > 0 && gw < nw) m.add("Gross<Net?")
+        return if (m.isEmpty()) "Check karo" else "Dekho: " + m.joinToString(", ") + " (tap karo)"
+    }
+    private fun evalItem(si: ScanItem) {
+        if (scanMode == "IN") {
+            val k = si.f["roll"] ?: ""
+            si.key = k
+            if (!valid(si.f)) { si.state = 1; si.msg = missing(si.f) }
+            else if (Store.rolls[k]?.status == "IN") { si.state = 2; si.msg = "Pehle se stock mein hai" }
+            else { si.state = 0; si.msg = "Ready ✔" }
+        } else {
+            val m = matchOut(si)
+            si.key = m
+            if (m == null) { si.state = 1; si.msg = if ((si.f["roll"] ?: "").isEmpty()) "Roll no padha nahi gaya (tap karo)" else "Stock mein nahi mila (tap karo)" }
+            else if (Store.rolls[m]?.status == "OUT") { si.state = 2; si.msg = "Pehle hi OUT ho chuka" }
+            else { si.state = 0; si.msg = "Ready ✔" }
+        }
+    }
+    private fun evalAll() {
+        val seen = HashSet<String>()
+        for (si in reviewItems) {
+            evalItem(si)
+            if (si.state == 0) {
+                val k = si.key ?: ""
+                if (!seen.add(k)) { si.state = 2; si.msg = "Ye roll is batch mein dobara hai" }
             }
         }
     }
 
-    private fun onFrame(t: Text, bcRaw: String, iw: Int, ih: Int) {
-        val ls = ArrayList<L>()
-        for (b in t.textBlocks) for (l in b.lines) { val bb = l.boundingBox ?: continue; ls.add(L(l.text, bb)) }
-        val f = parse(ls).toMutableMap()
-        val bc = bcRaw.uppercase().replace(Regex("[^A-Z0-9\\-/]"), "")
-        if (bc.isNotEmpty() && f["roll"].isNullOrEmpty()) f["roll"] = bc
-        draw(ls, f, iw, ih)
-        chipsTv.text = F.chunked(3).joinToString("\n") { r -> r.joinToString("    ") { k -> "${LBL[k]}: ${if (f[k].isNullOrEmpty()) "—" else f[k]}" } }
-        if (F.none { !f[it].isNullOrEmpty() }) {
-            empty++
-            if (empty > 3) { hist.clear(); ovHist.clear(); status("Sticker camera ke saamne rakho") }
-            return
-        }
-        empty = 0
-        if (mode == "IN") handleIn(f) else handleOut(f, t.text, bc)
-    }
-
-    private fun draw(ls: List<L>, f: Map<String, String>, iw: Int, ih: Int) {
-        val vw = pv.width.toFloat(); val vh = pv.height.toFloat()
-        if (vw == 0f || iw == 0 || ih == 0) return
-        val sc = maxOf(vw / iw, vh / ih); val ox = (vw - iw * sc) / 2; val oy = (vh - ih * sc) / 2
-        val boxes = ArrayList<Pair<RectF, Boolean>>()
-        var u: RectF? = null
-        for (l in ls) {
-            val k = F.firstOrNull { LB[it]!!.containsMatchIn(l.text) } ?: continue
-            val r = RectF(l.box.left * sc + ox, l.box.top * sc + oy, l.box.right * sc + ox, l.box.bottom * sc + oy)
-            boxes.add(Pair(r, !f[k].isNullOrEmpty()))
-            if (u == null) u = RectF(r) else u.union(r)
-        }
-        u?.inset(-dp(10).toFloat(), -dp(10).toFloat())
-        ov.boxes = boxes; ov.outer = u; ov.invalidate()
-    }
-
-    private fun consensus(): Map<String, String> {
-        val o = HashMap<String, String>()
-        for (k in F) {
-            val c = hist.map { it[k] ?: "" }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount().maxByOrNull { it.value }
-            o[k] = if (c != null && c.value >= 2) c.key else ""
-        }
-        return o
-    }
-
-    private fun handleIn(f: Map<String, String>) {
-        val pr = hist.lastOrNull()?.get("roll") ?: ""
-        val r = f["roll"] ?: ""
-        if (r.isNotEmpty() && pr.isNotEmpty() && lev(r, pr) > 1) hist.clear()
-        hist.add(f); if (hist.size > 6) hist.removeAt(0)
-        val c = consensus()
-        if (!valid(c)) { status("Padh raha hoon... (${F.count { !c[it].isNullOrEmpty() }}/6 pakke)"); return }
-        doScan("IN", c["roll"]!!, toRoll(c))
-    }
-
-    private fun handleOut(f: Map<String, String>, text: String, bc: String) {
-        val ins = Store.rolls.values.filter { it.status == "IN" }
-        val flat = text.uppercase().replace(Regex("[^A-Z0-9]"), "")
-        val r = f["roll"] ?: ""
-        var m: String? = null
-        if (bc.isNotEmpty() && Store.rolls.containsKey(bc)) m = bc
-        if (m == null) {
-            val hit = ins.filter { val q = it.roll.replace(Regex("[^A-Z0-9]"), ""); q.length >= 4 && flat.contains(q) }
-            if (hit.size == 1) m = hit[0].roll
-        }
-        if (m == null && r.isNotEmpty()) {
-            if (Store.rolls.containsKey(r)) m = r
-            else { val cd = ins.filter { it.roll.length >= 5 && lev(it.roll, r) <= 1 }; if (cd.size == 1) m = cd[0].roll }
-        }
-        if (m == null) { status(if (r.isNotEmpty()) "$r stock mein nahi mila" else "Roll no dhoondh raha hoon..."); return }
-        if (bc.isNotEmpty() && m == bc) { doScan("OUT", m, null); return }
-        ovHist.add(m); if (ovHist.size > 3) ovHist.removeAt(0)
-        if (ovHist.count { it == m } >= 2) doScan("OUT", m, null) else status("Roll mila: $m ... confirm ho raha hai")
-    }
-
-    private fun doScan(type: String, key: String, d: Roll?) {
-        val ck = type + key; val now = System.currentTimeMillis()
-        val last = cool[ck]
-        if (last != null && now - last < 6000) return
-        cool[ck] = now
-        val res = Store.commit(type, key, d)
-        when (res) {
-            "ok" -> { feedback(true); status("✔ $key – $type SAVED", GREEN, 2500); hist.clear(); ovHist.clear(); stats() }
-            "dup" -> { feedback(false); status(if (type == "IN") "$key pehle se stock mein hai" else "$key pehle hi OUT ho chuka hai", AMBER, 2500) }
-            else -> { feedback(false); status("$key kabhi IN nahi hua", RED, 2500) }
+    private fun openReview(n: List<ScanItem>) {
+        if (n.isEmpty()) { toast("Scan se kuch nahi mila"); return }
+        val wasOpen = reviewV.visibility == View.VISIBLE
+        if (!wasOpen) reviewItems.clear()
+        reviewItems.addAll(n)
+        evalAll(); renderReview()
+        if (!wasOpen) {
+            reviewV.visibility = View.VISIBLE
+            reviewV.translationY = resources.displayMetrics.heightPixels.toFloat()
+            reviewV.animate().translationY(0f).setDuration(280).start()
+            fab.visibility = View.GONE
         }
     }
-
-    private fun undo() {
-        if (Store.logs.isEmpty()) { toast("Undo ke liye kuch nahi"); return }
-        val l = Store.logs[0]
-        confirm("Undo: ${l.type} – ${l.roll} ?") { Store.undo(); cool.clear(); refresh(); toast("Undo ho gaya") }
+    private fun closeReview() {
+        reviewV.animate().translationY(resources.displayMetrics.heightPixels.toFloat()).setDuration(220).withEndAction {
+            reviewV.visibility = View.GONE; reviewItems.clear()
+            fab.visibility = if (tab == 3) View.GONE else View.VISIBLE
+        }.start()
+    }
+    private fun renderReview() {
+        reviewList.removeAllViews()
+        val ready = reviewItems.count { it.state == 0 }
+        reviewTitle.text = "Scan Review – $scanMode"
+        reviewSub.text = "${reviewItems.size} scan  ·  $ready ready"
+        reviewItems.forEachIndexed { idx, si ->
+            val c = hbox().apply {
+                background = rounded(Color.WHITE); elevation = dp(2).toFloat(); setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutParams = lp().apply { setMargins(0, 0, 0, dp(10)) }; setOnClickListener { editItem(si) }
+            }
+            val img = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(LINE, 10); clipToOutline = true
+                if (si.bmp != null) setImageBitmap(si.bmp)
+                setOnClickListener { viewScan(si) }
+            }
+            c.addView(img, lp(dp(72), dp(72)).apply { rightMargin = dp(12) })
+            val stock = if (scanMode == "OUT") si.key?.let { Store.rolls[it] } else null
+            val roll = stock?.roll ?: (si.f["roll"] ?: "")
+            val g = stock?.gauge ?: (si.f["gauge"] ?: ""); val w = stock?.width ?: (si.f["width"] ?: "")
+            val len = stock?.let { numStr(it.len) } ?: (si.f["len"] ?: ""); val gw = stock?.let { numStr(it.gw) } ?: (si.f["gw"] ?: "")
+            val nw = stock?.let { numStr(it.nw) } ?: (si.f["nw"] ?: "")
+            val mid = vbox()
+            mid.addView(tv(if (roll.isEmpty()) "Roll no ?" else roll, 17f, true))
+            mid.addView(tv("${if (g.isEmpty()) "—" else g} | ${if (w.isEmpty()) "—" else w}", 13f, false, SUB))
+            mid.addView(tv("Mtr ${if (len.isEmpty()) "—" else len}  ·  Gross ${if (gw.isEmpty()) "—" else gw}  ·  Net ${if (nw.isEmpty()) "—" else nw}", 12f, false, SUB))
+            val col = if (si.state == 0) GREEN else if (si.state == 1) AMBER else RED
+            mid.addView(tv(si.msg, 12f, true, col).apply {
+                background = rounded((col and 0xFFFFFF) or 0x22000000, 8); setPadding(dp(8), dp(3), dp(8), dp(3))
+            }, lp(-2, -2).apply { topMargin = dp(6) })
+            c.addView(mid, lp(0, -2).apply { weight = 1f })
+            c.addView(tv("✕", 16f, false, SUB).apply {
+                setPadding(dp(10), dp(6), dp(4), dp(6))
+                setOnClickListener { reviewItems.remove(si); if (reviewItems.isEmpty()) closeReview() else { evalAll(); renderReview() } }
+            })
+            reviewList.addView(c); appear(c, idx)
+        }
+        confirmBtn.text = "CONFIRM $scanMode  ($ready)"
+        confirmBtn.background = rounded(if (ready == 0) 0xFF94A3B8.toInt() else if (scanMode == "IN") GREEN else ORANGE, 14)
+    }
+    private fun editItem(si: ScanItem) {
+        form("Roll check karo", si.f, scanMode == "IN") { m ->
+            si.f = norm(m).toMutableMap(); evalAll(); renderReview(); true
+        }
+    }
+    private fun viewScan(si: ScanItem) {
+        val ly = vbox().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
+        val iv = ImageView(this).apply { adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER }
+        val big = thumb(si.uri, 1400)
+        if (big != null) iv.setImageBitmap(big)
+        ly.addView(iv, lp())
+        ly.addView(tv("Padha hua text:", 12f, true, SUB).apply { setPadding(0, dp(10), 0, dp(4)) })
+        ly.addView(tv(if (si.text.isBlank()) "(kuch nahi padha)" else si.text, 12f).apply { setTextIsSelectable(true) })
+        AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(ly) }).setPositiveButton("Close", null).show()
+    }
+    private fun confirmReview() {
+        var ok = 0
+        val done = ArrayList<ScanItem>()
+        for (si in reviewItems) {
+            if (si.state != 0) continue
+            val res = if (scanMode == "IN") Store.commit("IN", si.f["roll"] ?: "", toRoll(si.f)) else Store.commit("OUT", si.key ?: "", null)
+            if (res == "ok") { ok++; done.add(si) }
+        }
+        reviewItems.removeAll(done)
+        if (ok > 0) { feedback(true); toast("$ok roll $scanMode ho gaye ✔") } else { feedback(false); toast("Kuch save nahi hua, items check karo") }
+        evalAll(); refresh()
+        if (reviewItems.isEmpty()) closeReview() else renderReview()
     }
 
-    /* ---------- FORMS ---------- */
-    private fun form(title: String, init: Roll?, full: Boolean, ok: (Map<String, String>) -> Boolean) {
-        val ly = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+    /* ---------- forms & dialogs ---------- */
+    private fun rollMap(r: Roll) = mapOf("roll" to r.roll, "gauge" to r.gauge, "width" to r.width,
+        "len" to numStr(r.len), "gw" to numStr(r.gw), "nw" to numStr(r.nw))
+
+    private fun form(title: String, init: Map<String, String>?, full: Boolean, ok: (Map<String, String>) -> Boolean) {
+        val ly = vbox().apply { setPadding(dp(20), dp(8), dp(20), 0) }
         val e = LinkedHashMap<String, EditText>()
-        fun add(k: String, h: String, num: Boolean, v: String) {
+        fun add(k: String, h: String, num: Boolean) {
             val x = EditText(this@MainActivity)
-            x.hint = h; x.setText(v)
-            x.inputType = if (num) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            x.hint = h; x.setText(init?.get(k) ?: "")
+            x.inputType = if (num) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
             e[k] = x; ly.addView(x)
         }
-        add("roll", "ROLL NO", false, init?.roll ?: "")
+        add("roll", "ROLL NO", false)
         if (full) {
-            add("gauge", "GAUGE (20/MATT)", false, init?.gauge ?: "")
-            add("width", "WIDTH (330/13\")", false, init?.width ?: "")
-            add("len", "LENGTH (MTR)", true, numStr(init?.len ?: 0.0))
-            add("gw", "GROSS KG", true, numStr(init?.gw ?: 0.0))
-            add("nw", "NET KG", true, numStr(init?.nw ?: 0.0))
+            add("gauge", "GAUGE (20/MATT)", false); add("width", "WIDTH (330/13\")", false)
+            add("len", "LENGTH (MTR)", true); add("gw", "GROSS KG", true); add("nw", "NET KG", true)
         }
         val d = AlertDialog.Builder(this).setTitle(title).setView(ScrollView(this).apply { addView(ly) })
             .setPositiveButton("SAVE", null).setNegativeButton("Cancel", null).create()
@@ -555,13 +861,18 @@ class MainActivity : AppCompatActivity() {
             if (ok(e.mapValues { it.value.text.toString().trim() })) d.dismiss()
         }
     }
-
-    private fun manual() {
-        val out = mode == "OUT"
-        form("Manual $mode", null, !out) { m ->
-            val d = norm(m)
-            val r = d["roll"]!!
-            if (out) {
+    private fun report(res: String, roll: String, type: String): Boolean {
+        when (res) {
+            "ok" -> { feedback(true); toast("$roll – $type ho gaya ✔"); refresh() }
+            "dup" -> toast(if (type == "IN") "Ye roll pehle se stock mein hai" else "Ye roll pehle hi OUT hai")
+            else -> toast("Ye roll kabhi IN nahi hua")
+        }
+        return res == "ok"
+    }
+    private fun manual(type: String) {
+        form("Manual $type", null, type == "IN") { m ->
+            val d = norm(m); val r = d["roll"] ?: ""
+            if (type == "OUT") {
                 if (r.isEmpty()) { toast("Roll no daalo"); return@form false }
                 report(Store.commit("OUT", r, null), r, "OUT")
             } else {
@@ -570,66 +881,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    private fun report(res: String, roll: String, type: String): Boolean {
-        when (res) {
-            "ok" -> { toast("$roll – $type ho gaya ✔"); refresh() }
-            "dup" -> toast(if (type == "IN") "Ye roll pehle se stock mein hai" else "Ye roll pehle hi OUT hai")
-            else -> toast("Ye roll kabhi IN nahi hua")
-        }
-        return res == "ok"
-    }
-
-    /* ---------- STOCK / HISTORY ---------- */
-    private fun rowView(r: Roll): View {
-        val ly = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(9), 0, dp(9)); setOnClickListener { rollDialog(r.roll) } }
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        left.addView(tv("${r.roll}  ·  ${r.status}", 15f, true, if (r.status == "IN") GREEN else ORANGE))
-        left.addView(tv("${r.gauge} | ${r.width}", 12f, false, GREY))
-        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
-        right.addView(tv("${numStr(r.len)} m · ${numStr(r.nw)} kg", 13f, true))
-        right.addView(tv(fd(if (r.status == "OUT") r.outAt else r.inAt), 11f, false, GREY))
-        ly.addView(left, LinearLayout.LayoutParams(0, -2, 1f)); ly.addView(right)
-        return ly
-    }
-
-    private fun renderStock() {
-        stockList.removeAllViews()
-        val a = Store.rolls.values.filter {
-            (stockFilter == "" || it.status == stockFilter) && (query.isEmpty() || (it.roll + " " + it.gauge + " " + it.width).uppercase().contains(query))
-        }
-        val kg = a.sumOf { it.nw }; val mtr = a.sumOf { it.len }
-        stockList.addView(card().apply { addView(tv("${a.size} rolls · ${"%.1f".format(kg)} kg · ${mtr.toInt()} mtr", 15f, true)) })
-        if (a.isEmpty()) { stockList.addView(card().apply { addView(tv("Kuch nahi mila.")) }); return }
-        if (stockFilter == "IN") {
-            val g = a.groupBy { it.gauge + " | " + it.width }.toSortedMap()
-            for ((k, v) in g) {
-                val c = card()
-                c.addView(tv("$k   —   ${v.size} rolls · ${"%.1f".format(v.sumOf { it.nw })} kg", 14f, true, BLUE))
-                v.sortedBy { it.inAt }.forEach { c.addView(rowView(it)) }
-                stockList.addView(c)
-            }
-        } else {
-            val c = card()
-            a.sortedByDescending { if (it.status == "OUT") it.outAt else it.inAt }.take(150).forEach { c.addView(rowView(it)) }
-            stockList.addView(c)
-        }
-    }
-
-    private fun renderHist() {
-        histList.removeAllViews()
-        val c = card()
-        c.addView(tv("${Store.logs.size} entries", 15f, true))
-        Store.logs.take(200).forEach { l ->
-            val ly = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, dp(8)) }
-            val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            left.addView(tv("${l.roll}  ·  ${l.type}", 14f, true, if (l.type == "IN") GREEN else ORANGE))
-            left.addView(tv("${l.gauge} | ${l.width} · ${numStr(l.nw)} kg", 12f, false, GREY))
-            ly.addView(left, LinearLayout.LayoutParams(0, -2, 1f)); ly.addView(tv(fd(l.t), 11f, false, GREY))
-            c.addView(ly)
-        }
-        histList.addView(c)
-    }
-
     private fun rollDialog(k: String) {
         val r = Store.rolls[k] ?: return
         val msg = "Gauge: ${r.gauge}\nWidth: ${r.width}\nLength: ${numStr(r.len)} mtr\nGross / Net: ${numStr(r.gw)} / ${numStr(r.nw)} kg\nIN: ${fd(r.inAt)}" +
@@ -639,10 +890,9 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Delete") { _, _ -> confirm("${r.roll} delete karna hai?") { Store.rolls.remove(k); Store.save(); refresh() } }
             .setNeutralButton("Close", null).show()
     }
-
     private fun editRoll(k: String) {
         val r = Store.rolls[k] ?: return
-        form("Edit Roll", r, true) { m ->
+        form("Edit Roll", rollMap(r), true) { m ->
             val d = norm(m)
             if (!valid(d)) { toast("Values sahi bharo (Gross >= Net)"); return@form false }
             val nk = d["roll"]!!
@@ -656,18 +906,25 @@ class MainActivity : AppCompatActivity() {
             Store.save(); refresh(); toast("Update ho gaya"); true
         }
     }
+    private fun undo() {
+        if (Store.logs.isEmpty()) { toast("Undo ke liye kuch nahi"); return }
+        val l = Store.logs[0]
+        confirm("Undo: ${l.type} – ${l.roll} ?") { Store.undo(); refresh(); toast("Undo ho gaya") }
+    }
 
-    /* ---------- EXPORT ---------- */
+    /* ---------- export ---------- */
     private fun q(v: Any?) = "\"" + (v?.toString() ?: "").replace("\"", "\"\"") + "\""
     private fun exportStock() {
         val a = Store.rolls.values.filter { it.status == "IN" }
         if (a.isEmpty()) { toast("Stock khali hai"); return }
-        pending = "\uFEFFRoll,Gauge,Width,Mtr,Gross,Net,IN Date\n" + a.joinToString("\n") { listOf(it.roll, it.gauge, it.width, it.len, it.gw, it.nw, fd(it.inAt)).joinToString(",") { x -> q(x) } }
+        pending = "\uFEFFRoll,Gauge,Width,Mtr,Gross,Net,IN Date\n" +
+            a.joinToString("\n") { listOf(it.roll, it.gauge, it.width, it.len, it.gw, it.nw, fd(it.inAt)).joinToString(",") { x -> q(x) } }
         saver.launch("nc_stock_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".csv")
     }
     private fun exportHist() {
         if (Store.logs.isEmpty()) { toast("History khali hai"); return }
-        pending = "\uFEFFDate,Type,Roll,Gauge,Width,Net\n" + Store.logs.joinToString("\n") { listOf(fd(it.t), it.type, it.roll, it.gauge, it.width, it.nw).joinToString(",") { x -> q(x) } }
+        pending = "\uFEFFDate,Type,Roll,Gauge,Width,Net\n" +
+            Store.logs.joinToString("\n") { listOf(fd(it.t), it.type, it.roll, it.gauge, it.width, it.nw).joinToString(",") { x -> q(x) } }
         saver.launch("nc_history_" + SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()) + ".csv")
     }
 }
