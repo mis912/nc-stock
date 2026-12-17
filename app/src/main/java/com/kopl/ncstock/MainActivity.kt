@@ -81,7 +81,10 @@ class Entry(val t: Long, val type: String, var key: String, val n: Int, val prod
     }
 }
 
+fun delta(e: Entry): Int = when (e.type) { "IN" -> e.n; "OUT" -> -e.n; else -> e.n }
+
 class SheetLot(val key: String, val product: String, val len: Double, val width: String, val nw: Double, var qty: Int)
+class LRow(val lot: Lot, val open: Int, val inn: Int, val out: Int, val close: Int)
 
 object Store {
     lateinit var sp: SharedPreferences
@@ -119,6 +122,10 @@ object Store {
     }
     fun save() { sp.edit().putString("db", dump()).apply() }
 
+    fun addLog(type: String, lot: Lot, n: Int) {
+        logs.add(0, Entry(System.currentTimeMillis(), type, lot.key, n, lot.product, lot.len, lot.width, lot.nw))
+    }
+
     fun commit(type: String, key: String, n: Int, t: Lot?): String {
         if (n <= 0) return "bad"
         val lot: Lot = lots[key] ?: run {
@@ -127,13 +134,13 @@ object Store {
         }
         if (type == "IN") lot.qty += n
         else { if (lot.qty < n) return "short"; lot.qty -= n }
-        logs.add(0, Entry(System.currentTimeMillis(), type, key, n, lot.product, lot.len, lot.width, lot.nw))
+        addLog(type, lot, n)
         save(); return "ok"
     }
     fun undo() {
         if (logs.isEmpty()) return
         val l = logs[0]; val lot = lots[l.key]
-        if (lot != null) { if (l.type == "IN") lot.qty = maxOf(0, lot.qty - l.n) else lot.qty += l.n }
+        if (lot != null) lot.qty = maxOf(0, lot.qty - delta(l))
         logs.removeAt(0); save()
     }
 }
@@ -209,6 +216,8 @@ fun canon(p: String): String {
 fun prodShort(p: String): String = p.replace("Thermal", "", true).trim().ifEmpty { p }
 fun lotKey(p: String, len: Double, w: String, nw: Double): String =
     p.uppercase().replace(" ", "") + "|" + numStr(len) + "|" + w.replace(" ", "").uppercase() + "|" + numStr(r2(nw))
+fun numsOf(t: String): List<Double> =
+    Regex("\\d+(?:[.,]\\d+)?").findAll(t).mapNotNull { it.value.replace(',', '.').toDoubleOrNull() }.toList()
 
 fun csvRows(s: String): List<List<String>> {
     val rows = ArrayList<List<String>>()
@@ -356,6 +365,9 @@ class ScanItem(var bmp: Bitmap?, var jpg: ByteArray?, var f: MutableMap<String, 
     var state = 1
     var msg = ""
     var n = 1
+    val nums: List<Double> = numsOf(text)
+    val flat: String = text.replace(Regex("\\s"), "").replace(',', '.')
+    val prodSeen: String = detectProduct(text)
 }
 
 class Fld(val k: String, val hint: String, val kind: Int = 0)
@@ -367,12 +379,16 @@ class MainActivity : AppCompatActivity() {
     private val AMBER = 0xFFD97706.toInt(); private val BG = 0xFFF4F6FA.toInt(); private val TXT = 0xFF0F172A.toInt()
     private val SUB = 0xFF64748B.toInt(); private val LINE = 0xFFE2E8F0.toInt()
     private val XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    private val PERIODS = listOf("Aaj", "7 din", "Is mahine", "Sab")
 
     private lateinit var homeV: ScrollView
     private lateinit var homeCol: LinearLayout
     private lateinit var stockV: LinearLayout
     private lateinit var stockList: LinearLayout
     private lateinit var chipRow: LinearLayout
+    private lateinit var ledgerV: LinearLayout
+    private lateinit var ledList: LinearLayout
+    private lateinit var ledChips: LinearLayout
     private lateinit var histV: LinearLayout
     private lateinit var histList: LinearLayout
     private lateinit var histChips: LinearLayout
@@ -421,6 +437,8 @@ class MainActivity : AppCompatActivity() {
     private var scanMode = "IN"
     private var stockFilter = "S"
     private var histFilter = ""
+    private var ledPeriod = 2
+    private var ledProd = ""
     private var query = ""
     private var histLimit = 60
     private var pending = ByteArray(0)
@@ -514,6 +532,11 @@ class MainActivity : AppCompatActivity() {
         val d = startOfDay(t); val td = startOfDay()
         return if (d == td) "Aaj" else if (d == td - 86400000L) "Kal" else SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(t))
     }
+    private fun periodFrom(p: Int): Long {
+        val td = startOfDay()
+        val c = Calendar.getInstance(); c.set(Calendar.DAY_OF_MONTH, 1)
+        return when (p) { 0 -> td; 1 -> td - 6 * 86400000L; 2 -> startOfDay(c.timeInMillis); else -> 0L }
+    }
     @Suppress("DEPRECATION")
     private fun feedback(ok: Boolean) {
         try { tg?.startTone(if (ok) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_NACK, if (ok) 150 else 300) } catch (e: Exception) {}
@@ -565,6 +588,12 @@ class MainActivity : AppCompatActivity() {
         stockV.addView(search, lp()); stockV.addView(chipRow, lp())
         stockV.addView(ScrollView(this).apply { addView(stockList); isVerticalScrollBarEnabled = false }, lp(-1, 0).apply { weight = 1f })
 
+        ledgerV = vbox().apply { setPadding(dp(14), dp(14), dp(14), 0) }
+        ledChips = vbox().apply { setPadding(0, 0, 0, dp(10)) }
+        ledList = vbox().apply { setPadding(0, 0, 0, dp(100)) }
+        ledgerV.addView(ledChips, lp())
+        ledgerV.addView(ScrollView(this).apply { addView(ledList); isVerticalScrollBarEnabled = false }, lp(-1, 0).apply { weight = 1f })
+
         histV = vbox().apply { setPadding(dp(14), dp(14), dp(14), 0) }
         histChips = hbox().apply { setPadding(0, 0, 0, dp(10)) }
         histList = vbox().apply { setPadding(0, 0, 0, dp(100)) }
@@ -574,7 +603,7 @@ class MainActivity : AppCompatActivity() {
         moreCol = vbox().apply { setPadding(dp(14), dp(14), dp(14), dp(30)) }
         moreV = ScrollView(this).apply { addView(moreCol); isVerticalScrollBarEnabled = false }
 
-        for (v in listOf<View>(homeV, stockV, histV, moreV)) content.addView(v, FrameLayout.LayoutParams(-1, -1))
+        for (v in listOf<View>(homeV, stockV, ledgerV, histV, moreV)) content.addView(v, FrameLayout.LayoutParams(-1, -1))
 
         fab = tv("📷", 26f).apply {
             gravity = Gravity.CENTER; background = oval(BLUE); elevation = dp(8).toFloat()
@@ -582,11 +611,11 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(fab, FrameLayout.LayoutParams(dp(64), dp(64), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(18), dp(18)) })
 
-        val nav = hbox().apply { setBackgroundColor(Color.WHITE); elevation = dp(10).toFloat(); setPadding(dp(6), dp(6), dp(6), dp(6)) }
-        navs = listOf("🏠\nHome", "📦\nStock", "🕘\nHistory", "⚙\nMore").mapIndexed { i, t ->
-            TextView(this).apply { text = t; gravity = Gravity.CENTER; textSize = 12f; setPadding(0, dp(8), 0, dp(8)); setOnClickListener { showTab(i) } }
+        val nav = hbox().apply { setBackgroundColor(Color.WHITE); elevation = dp(10).toFloat(); setPadding(dp(4), dp(6), dp(4), dp(6)) }
+        navs = listOf("🏠\nHome", "📦\nStock", "📒\nLedger", "🕘\nHistory", "⚙\nMore").mapIndexed { i, t ->
+            TextView(this).apply { text = t; gravity = Gravity.CENTER; textSize = 11f; setPadding(0, dp(8), 0, dp(8)); setOnClickListener { showTab(i) } }
         }
-        navs.forEach { nav.addView(it, lp(0, -2).apply { weight = 1f; setMargins(dp(3), 0, dp(3), 0) }) }
+        navs.forEach { nav.addView(it, lp(0, -2).apply { weight = 1f; setMargins(dp(2), 0, dp(2), 0) }) }
         col.addView(nav, lp())
 
         reviewV = vbox().apply { setBackgroundColor(BG); visibility = View.GONE; isClickable = true }
@@ -622,7 +651,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTab(i: Int) {
         tab = i
-        val all = listOf<View>(homeV, stockV, histV, moreV)
+        val all = listOf<View>(homeV, stockV, ledgerV, histV, moreV)
         all.forEachIndexed { n, v -> v.visibility = if (n == i) View.VISIBLE else View.GONE }
         navs.forEachIndexed { n, t ->
             t.setTextColor(if (n == i) BLUE else SUB)
@@ -630,11 +659,11 @@ class MainActivity : AppCompatActivity() {
             t.background = if (n == i) rounded(0xFFE0E7FF.toInt(), 12) else null
         }
         val v = all[i]; v.alpha = 0f; v.animate().alpha(1f).setDuration(180).start()
-        fab.visibility = if (i == 3) View.GONE else View.VISIBLE
+        fab.visibility = if (i == 4) View.GONE else View.VISIBLE
         refresh()
     }
     private fun refresh() {
-        when (tab) { 0 -> renderHome(); 1 -> renderStock(); 2 -> renderHist(); 3 -> renderMore() }
+        when (tab) { 0 -> renderHome(); 1 -> renderStock(); 2 -> renderLedger(); 3 -> renderHist(); 4 -> renderMore() }
     }
 
     /* ---------- CAMERA SCREEN ---------- */
@@ -832,7 +861,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun addCaptured(si: ScanItem, auto: Boolean) {
         evalItem(si)
-        val nothing = si.f["width"].isNullOrEmpty() && (si.f["nw"]?.toDoubleOrNull() ?: 0.0) <= 0.0
+        val nothing = si.f["width"].isNullOrEmpty() && (si.f["nw"]?.toDoubleOrNull() ?: 0.0) <= 0.0 && si.nums.size < 2
         if (nothing && auto) { armed = true; camSay("Sticker clear nahi padha, thoda paas ya sthir rakho", false); return }
         val mk = si.key
         val ex = if (mk != null) camBatch.firstOrNull { it.key == mk } else null
@@ -840,14 +869,18 @@ class MainActivity : AppCompatActivity() {
             ex.n += 1; ex.bmp = si.bmp; ex.jpg = si.jpg
             feedback(true); thumbB.setImageBitmap(si.bmp)
             camInfo.setTextColor(0xFF86EFAC.toInt())
-            camInfo.text = "${prodShort(si.f["product"] ?: "")} ${si.f["width"] ?: ""}  ×${ex.n} box"
+            val lt = Store.lots[mk]
+            camInfo.text = if (lt != null && scanMode == "OUT") "${prodShort(lt.product)} ${lt.width}  ×${ex.n} box"
+            else "${prodShort(si.f["product"] ?: "")} ${si.f["width"] ?: ""}  ×${ex.n} box"
             camSay("✔ Count: ${ex.n} box. Agla box dikhao ya DONE", true)
             updateDone(); return
         }
         camBatch.add(si); feedback(true)
         thumbB.setImageBitmap(si.bmp)
         camInfo.setTextColor(if (si.state == 0) 0xFF86EFAC.toInt() else 0xFFFCD34D.toInt())
-        camInfo.text = "${prodShort(si.f["product"] ?: "")} ${si.f["width"] ?: "?"}  —  ${si.msg}"
+        val lt2 = si.key?.let { Store.lots[it] }
+        camInfo.text = if (scanMode == "OUT" && lt2 != null) "${prodShort(lt2.product)} ${lt2.width} · ${numStr(lt2.nw)}kg  —  ${si.msg}"
+        else "${prodShort(si.f["product"] ?: "")} ${si.f["width"] ?: "?"}  —  ${si.msg}"
         camSay("✔ Scan hua! Agla box dikhao ya DONE dabao", true)
         updateDone()
     }
@@ -866,19 +899,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     /* ---------- MATCHING / REVIEW LOGIC ---------- */
-    private fun candidates(si: ScanItem): List<Lot> {
-        val f = si.f
-        val w = mm(f["width"] ?: "")
-        val nw = f["nw"]?.toDoubleOrNull() ?: 0.0
-        if (w.isEmpty() && nw <= 0) return emptyList()
-        var c = Store.lots.values.filter { it.qty > 0 }
-        if (w.isNotEmpty()) c = c.filter { mm(it.width) == w }
-        val p = f["product"] ?: ""
-        if (p.isNotEmpty()) { val d = c.filter { it.product.equals(p, true) }; if (d.isNotEmpty()) c = d }
-        val len = f["len"]?.toDoubleOrNull() ?: 0.0
-        if (len > 0) { val d = c.filter { it.len == len }; if (d.isNotEmpty()) c = d }
-        if (nw > 0) { val d = c.filter { Math.abs(it.nw - nw) <= 0.05 }; if (d.isNotEmpty()) c = d }
-        return c
+    private fun scoreLot(l: Lot, si: ScanItem): Int {
+        var s = 0
+        val wmm = mm(l.width).toDoubleOrNull()
+        if (wmm != null && si.nums.any { it == wmm }) s += 4
+        if (l.width.isNotEmpty() && si.flat.contains(l.width)) s += 2
+        if (l.nw > 0 && si.nums.any { Math.abs(it - l.nw) < 0.011 }) s += 5
+        if (l.len > 0 && si.nums.any { it == l.len }) s += 2
+        if (si.prodSeen.isNotEmpty()) { if (si.prodSeen.equals(l.product, true)) s += 2 else s -= 3 }
+        else if (l.product.equals(Store.defProd, true)) s += 1
+        return s
     }
 
     private fun evalItem(si: ScanItem) {
@@ -905,10 +935,18 @@ class MainActivity : AppCompatActivity() {
             if (pk != null && Store.lots.containsKey(pk)) {
                 si.key = pk; si.state = 0; si.msg = "Stock: ${Store.lots[pk]!!.qty} box"; return
             }
-            val c = candidates(si)
-            if (c.size == 1) { si.key = c[0].key; si.state = 0; si.msg = "Stock: ${c[0].qty} box" }
-            else if (c.isEmpty()) { si.key = null; si.state = 1; si.msg = "Stock mein nahi mila (tap karo)" }
-            else { si.key = null; si.state = 1; si.msg = "${c.size} lots match, tap karke chuno" }
+            val all = Store.lots.values.filter { it.qty > 0 }
+            if (all.isEmpty()) { si.key = null; si.state = 1; si.msg = "Stock khali hai, pehle import karo"; return }
+            val ranked = all.map { Pair(it, scoreLot(it, si)) }.sortedByDescending { it.second }
+            val best = ranked[0]
+            val second = if (ranked.size > 1) ranked[1].second else -100
+            if (best.second >= 6 && best.second - second >= 3) {
+                si.key = best.first.key; si.state = 0; si.msg = "Match ✔ · stock ${best.first.qty} box"
+            } else if (best.second >= 4) {
+                si.key = null; si.state = 1; si.msg = "Kai lots milte-julte hain, tap karke chuno"
+            } else {
+                si.key = null; si.state = 1; si.msg = "Sticker se lot nahi mila (tap karke chuno)"
+            }
         }
     }
 
@@ -942,7 +980,7 @@ class MainActivity : AppCompatActivity() {
     private fun closeReview() {
         reviewV.animate().translationY(resources.displayMetrics.heightPixels.toFloat()).setDuration(220).withEndAction {
             reviewV.visibility = View.GONE; reviewItems.clear()
-            fab.visibility = if (tab == 3) View.GONE else View.VISIBLE
+            fab.visibility = if (tab == 4) View.GONE else View.VISIBLE
         }.start()
     }
 
@@ -1004,16 +1042,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun pickLot(si: ScanItem) {
-        chooseLot(si.f["width"] ?: "") { lot -> si.picked = lot.key; evalAll(); renderReview() }
+        chooseLot(si) { lot -> si.picked = lot.key; evalAll(); renderReview() }
     }
-    private fun chooseLot(widthHint: String, cb: (Lot) -> Unit) {
-        val w = mm(widthHint)
-        var list = Store.lots.values.filter { it.qty > 0 }
-        if (w.isNotEmpty()) { val d = list.filter { mm(it.width) == w }; if (d.isNotEmpty()) list = d }
-        list = list.sortedWith(compareBy<Lot>({ it.product }, { -(mm(it.width).toIntOrNull() ?: 0) }, { it.nw })).take(80)
-        if (list.isEmpty()) { toast("Stock khali hai"); return }
-        val labels = list.map { "${prodShort(it.product)} | ${it.width} | ${numStr(it.len)}m | ${numStr(it.nw)}kg  →  ${it.qty} box" }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Kaunsa lot?").setItems(labels) { _, i -> cb(list[i]) }.show()
+    private fun chooseLot(si: ScanItem?, cb: (Lot) -> Unit) {
+        val all = Store.lots.values.filter { it.qty > 0 }
+        if (all.isEmpty()) { toast("Stock khali hai"); return }
+        val ranked: List<Lot> = if (si != null) all.map { Pair(it, scoreLot(it, si)) }.sortedByDescending { it.second }.map { it.first }
+        else all.sortedWith(compareBy<Lot>({ it.product }, { -(mm(it.width).toIntOrNull() ?: 0) }, { it.nw }))
+        val ly = vbox().apply { setPadding(dp(16), dp(8), dp(16), 0) }
+        val search = EditText(this)
+        search.hint = "🔍 Width ya kg likho (jaise 495 ya 27.74)"; search.isSingleLine = true
+        val lv = ListView(this)
+        ly.addView(search, lp()); ly.addView(lv, lp(-1, dp(360)))
+        var shown: List<Lot> = emptyList()
+        val ad = ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, ArrayList<String>())
+        lv.adapter = ad
+        fun refill() {
+            val q = search.text.toString().trim().uppercase()
+            shown = if (q.isEmpty()) ranked.take(60)
+            else ranked.filter { (it.product + " " + it.width + " " + numStr(it.nw) + " " + numStr(it.len)).uppercase().contains(q) }.take(60)
+            ad.clear()
+            ad.addAll(shown.map { "${prodShort(it.product)} | ${it.width} | ${numStr(it.len)}m | ${numStr(it.nw)}kg  →  ${it.qty} box" })
+            ad.notifyDataSetChanged()
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { refill() }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+        val d = AlertDialog.Builder(this).setTitle("Kaunsa lot?").setView(ly).setNegativeButton("Cancel", null).create()
+        lv.setOnItemClickListener { _, _, i, _ -> if (i < shown.size) { val l = shown[i]; d.dismiss(); cb(l) } }
+        refill(); d.show()
     }
     private fun viewScan(si: ScanItem) {
         val ly = vbox().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
@@ -1061,11 +1120,15 @@ class MainActivity : AppCompatActivity() {
     }
     private fun logRow(l: Entry): View {
         val r = hbox().apply { setPadding(0, dp(9), 0, dp(9)); setOnClickListener { lotDialog(l.key) } }
-        r.addView(tv(if (l.type == "IN") "↓" else "↑", 18f, true, Color.WHITE).apply { gravity = Gravity.CENTER; background = oval(if (l.type == "IN") GREEN else ORANGE) }, lp(dp(38), dp(38)).apply { rightMargin = dp(12) })
+        val col = when (l.type) { "IN" -> GREEN; "OUT" -> ORANGE; else -> BLUE2 }
+        val icon = when (l.type) { "IN" -> "↓"; "OUT" -> "↑"; else -> "≈" }
+        r.addView(tv(icon, 18f, true, Color.WHITE).apply { gravity = Gravity.CENTER; background = oval(col) }, lp(dp(38), dp(38)).apply { rightMargin = dp(12) })
         val mid = vbox(); mid.addView(tv("${prodShort(l.product)} | ${l.width}", 15f, true)); mid.addView(tv("${numStr(l.len)} m · ${numStr(l.nw)} kg", 12f, false, SUB))
         r.addView(mid, lp(0, -2).apply { weight = 1f })
+        val d = delta(l)
+        val amt = (if (d >= 0) "+" else "−") + "${Math.abs(d)} box" + (if (l.type == "ADJ") " (adj)" else "")
         val right = vbox().apply { gravity = Gravity.END }
-        right.addView(tv((if (l.type == "IN") "+" else "−") + "${l.n} box", 14f, true, if (l.type == "IN") GREEN else ORANGE)); right.addView(tv(fd(l.t), 11f, false, SUB))
+        right.addView(tv(amt, 14f, true, col)); right.addView(tv(fd(l.t), 11f, false, SUB))
         r.addView(right); return r
     }
     private fun renderHome() {
@@ -1100,7 +1163,8 @@ class MainActivity : AppCompatActivity() {
 
         val xc = card(8)
         addRow(xc, action("📥", "Google Sheet se import", "Sheet ka stock app mein le aao") { importFromSheet() })
-        addRow(xc, action("📊", "Excel Report", "Box stock + IN/OUT ki Excel file") { reportDialog() })
+        addRow(xc, action("📒", "Ledger", "Opening, IN, OUT aur Closing box") { showTab(2) })
+        addRow(xc, action("📊", "Excel Report", "Box stock, ledger aur IN/OUT ki Excel file") { reportDialog() })
         body.addView(xc, lp())
 
         val kr = hbox().apply { weightSum = 3f }
@@ -1128,7 +1192,7 @@ class MainActivity : AppCompatActivity() {
         val rc = card()
         val hd = hbox()
         hd.addView(tv("Recent Activity", 15f, true), lp(0, -2).apply { weight = 1f })
-        hd.addView(tv("Sab ›", 13f, true, BLUE).apply { setOnClickListener { showTab(2) } })
+        hd.addView(tv("Sab ›", 13f, true, BLUE).apply { setOnClickListener { showTab(3) } })
         rc.addView(hd, lp())
         if (Store.logs.isEmpty()) rc.addView(emptyState("📦", "Abhi koi entry nahi.\nPehle Google Sheet se stock import karo"))
         else Store.logs.take(6).forEach { addRow(rc, logRow(it)) }
@@ -1195,10 +1259,106 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /* ---------- LEDGER ---------- */
+    private fun ledgerRows(from: Long): List<LRow> {
+        val byKey = HashMap<String, MutableList<Entry>>()
+        for (e in Store.logs) if (e.t >= from) byKey.getOrPut(e.key) { ArrayList() }.add(e)
+        val res = ArrayList<LRow>()
+        for (lot in Store.lots.values) {
+            var inn = 0; var out = 0
+            for (e in byKey[lot.key] ?: emptyList<Entry>()) { val d = delta(e); if (d >= 0) inn += d else out += -d }
+            val open = lot.qty - inn + out
+            if (lot.qty > 0 || inn > 0 || out > 0 || open > 0) res.add(LRow(lot, open, inn, out, lot.qty))
+        }
+        return res
+    }
+    private fun z(v: Int) = if (v == 0) "-" else v.toString()
+    private fun ledRow(name: View, a: String, b: String, c: String, d: String, bold: Boolean, hdr: Boolean = false): LinearLayout {
+        val r = hbox()
+        r.addView(name, lp(0, -2).apply { weight = 1f })
+        val cols = listOf(a, b, c, d)
+        val colr = listOf(TXT, GREEN, ORANGE, BLUE)
+        for (i in 0 until 4) r.addView(tv(cols[i], if (hdr) 11f else 13f, bold, if (hdr) SUB else colr[i]).apply { gravity = Gravity.END }, lp(dp(46), -2))
+        return r
+    }
+    private fun renderLedger() {
+        ledChips.removeAllViews()
+        val r1 = hbox()
+        PERIODS.forEachIndexed { i, l -> r1.addView(chip(l, ledPeriod == i) { ledPeriod = i; renderLedger() }) }
+        val r2 = hbox().apply { setPadding(0, dp(8), 0, 0) }
+        listOf("" to "Sab", "G" to "Gloss", "M" to "Matt").forEach { (k, l) -> r2.addView(chip(l, ledProd == k) { ledProd = k; renderLedger() }) }
+        ledChips.addView(r1); ledChips.addView(r2)
+
+        ledList.removeAllViews()
+        val rows = ledgerRows(periodFrom(ledPeriod)).filter {
+            when (ledProd) { "G" -> it.lot.product.contains("Gloss", true); "M" -> it.lot.product.contains("Mat", true); else -> true }
+        }
+        val so = rows.sumOf { it.open }; val si = rows.sumOf { it.inn }; val sx = rows.sumOf { it.out }; val sc = rows.sumOf { it.close }
+        val tc = card()
+        tc.addView(tv("Opening $so  +  IN $si  −  OUT $sx  =  Closing $sc", 14f, true))
+        tc.addView(tv("box  ·  Import / Adjust bhi IN ya OUT mein gine gaye hain", 11f, false, SUB).apply { setPadding(0, dp(4), 0, 0) })
+        ledList.addView(tc); appear(tc, 0)
+        if (rows.isEmpty()) { ledList.addView(emptyState("📒", "Is period mein koi stock ya movement nahi")); return }
+
+        val hc = card(10)
+        hc.addView(ledRow(tv("Product | Width", 11f, true, SUB), "Open", "IN", "OUT", "Close", true, true))
+        ledList.addView(hc)
+        val groups = rows.groupBy { it.lot.product + "|" + it.lot.width }.values
+            .sortedWith(compareBy<List<LRow>>({ it[0].lot.product }, { -(mm(it[0].lot.width).toIntOrNull() ?: 0) }))
+        var idx = 1
+        for (g in groups) {
+            val gk = "L" + g[0].lot.product + "|" + g[0].lot.width
+            val c = card(0)
+            val head = ledRow(tv("${prodShort(g[0].lot.product)} | ${g[0].lot.width}", 14f, true, BLUE),
+                z(g.sumOf { it.open }), z(g.sumOf { it.inn }), z(g.sumOf { it.out }), z(g.sumOf { it.close }), true)
+            head.setPadding(dp(14), dp(14), dp(10), dp(14))
+            val bodyV = vbox().apply { setPadding(dp(14), 0, dp(10), dp(6)) }
+            g.sortedByDescending { it.lot.len }.forEach { r ->
+                val row = ledRow(tv("${numStr(r.lot.len)}m · ${numStr(r.lot.nw)}kg", 12f, false, SUB),
+                    z(r.open), z(r.inn), z(r.out), z(r.close), false)
+                row.setPadding(0, dp(9), 0, dp(9))
+                row.setOnClickListener { lotLedger(r.lot.key) }
+                addRow(bodyV, row)
+            }
+            if (gk in collapsed) bodyV.visibility = View.GONE
+            head.setOnClickListener {
+                if (gk in collapsed) { collapsed.remove(gk); bodyV.visibility = View.VISIBLE } else { collapsed.add(gk); bodyV.visibility = View.GONE }
+            }
+            press(head)
+            c.addView(head, lp()); c.addView(bodyV, lp())
+            ledList.addView(c); appear(c, idx++)
+        }
+    }
+    private fun lotLedger(k: String) {
+        val l = Store.lots[k] ?: return
+        val es = Store.logs.filter { it.key == k }.reversed().sortedBy { it.t }
+        var bal = l.qty - es.sumOf { delta(it) }
+        val ly = vbox().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
+        fun line(a: String, b: String, c: String, d: String, hdr: Boolean) {
+            val r = hbox().apply { setPadding(0, dp(7), 0, dp(7)) }
+            r.addView(tv(a, if (hdr) 11f else 12f, hdr, if (hdr) SUB else TXT), lp(0, -2).apply { weight = 1f })
+            r.addView(tv(b, 12f, hdr, if (hdr) SUB else GREEN).apply { gravity = Gravity.END }, lp(dp(46), -2))
+            r.addView(tv(c, 12f, hdr, if (hdr) SUB else ORANGE).apply { gravity = Gravity.END }, lp(dp(46), -2))
+            r.addView(tv(d, 12f, true, if (hdr) SUB else BLUE).apply { gravity = Gravity.END }, lp(dp(52), -2))
+            if (ly.childCount > 0) ly.addView(divider())
+            ly.addView(r)
+        }
+        line("Date", "IN", "OUT", "Balance", true)
+        if (bal != 0) line("Opening", "", "", bal.toString(), false)
+        for (e in es) {
+            val d = delta(e); bal += d
+            line(fd(e.t) + (if (e.type == "ADJ") " ≈" else ""), if (d > 0) "+$d" else "", if (d < 0) "${-d}" else "", bal.toString(), false)
+        }
+        if (es.isEmpty()) ly.addView(tv("Is lot ki abhi koi entry nahi.", 12f, false, SUB))
+        AlertDialog.Builder(this)
+            .setTitle("📒 ${prodShort(l.product)} | ${l.width}\n${numStr(l.len)}m · ${numStr(l.nw)}kg/box · ab: ${l.qty} box")
+            .setView(ScrollView(this).apply { addView(ly) }).setPositiveButton("Close", null).show()
+    }
+
     /* ---------- HISTORY ---------- */
     private fun renderHist() {
         histChips.removeAllViews()
-        listOf("" to "Sab", "IN" to "IN", "OUT" to "OUT").forEach { (k, l) ->
+        listOf("" to "Sab", "IN" to "IN", "OUT" to "OUT", "ADJ" to "Adjust").forEach { (k, l) ->
             histChips.addView(chip(l, histFilter == k) { histFilter = k; histLimit = 60; renderHist() })
         }
         histList.removeAllViews()
@@ -1227,7 +1387,7 @@ class MainActivity : AppCompatActivity() {
         addRow(c0, action("📄", "CSV file se import", "Sheet se download ki hui CSV") { csvOpener.launch(arrayOf("*/*")) })
         moreCol.addView(c0)
         val c1 = card()
-        addRow(c1, action("📊", "Excel Report (.xlsx)", "Summary + Stock + Movement, Share ya Save") { reportDialog() })
+        addRow(c1, action("📊", "Excel Report (.xlsx)", "Summary, Stock, Ledger aur Movement, Share ya Save") { reportDialog() })
         addRow(c1, action("✏", "Manual IN", "Box khud add karo") { manualIn() })
         addRow(c1, action("✏", "Manual OUT", "Lot chuno aur box nikalo") { manualOut() })
         moreCol.addView(c1)
@@ -1243,7 +1403,7 @@ class MainActivity : AppCompatActivity() {
             confirm("SAB data (stock + history) delete ho jayega. Pakka?") { Store.lots.clear(); Store.logs.clear(); Store.save(); refresh(); toast("Sab delete ho gaya") }
         })
         moreCol.addView(c3)
-        moreCol.addView(tv("NC Box Stock v1.0  ·  Data sirf is phone mein save hota hai, isliye backup lete rehna.", 12f, false, SUB).apply { setPadding(dp(4), dp(6), dp(4), 0) })
+        moreCol.addView(tv("NC Box Stock v1.2  ·  Data sirf is phone mein save hota hai, isliye backup lete rehna.", 12f, false, SUB).apply { setPadding(dp(4), dp(6), dp(4), 0) })
         for (i in 0 until moreCol.childCount) appear(moreCol.getChildAt(i), i)
     }
 
@@ -1297,34 +1457,43 @@ class MainActivity : AppCompatActivity() {
         val boxes = l.sumOf { it.qty }
         val gl = l.filter { it.product.contains("Gloss", true) }.sumOf { it.qty }
         val mt = l.filter { it.product.contains("Mat", true) }.sumOf { it.qty }
-        val msg = "${l.size} lots mile, total $boxes box (Gloss $gl, Matt $mt).\n\nREPLACE: app ka stock bilkul sheet jaisa ho jayega (app mein kiye IN/OUT badal jayenge).\n\nSIRF NAYE: sirf wo lots judenge jo app mein abhi nahi hain."
+        val msg = "${l.size} lots mile, total $boxes box (Gloss $gl, Matt $mt).\n\nREPLACE: app ka stock bilkul sheet jaisa ho jayega (app mein kiye IN/OUT badal jayenge). Jo lots sheet mein nahi hain unke box 0 ho jayenge.\n\nSIRF NAYE: sirf wo lots judenge jo app mein abhi nahi hain.\n\nDono tarah ka change ledger mein 'Adjust' ki tarah dikhega."
         AlertDialog.Builder(this).setTitle("Import karein?").setMessage(msg)
             .setPositiveButton("REPLACE") { _, _ -> applyImport(l, true) }
             .setNegativeButton("SIRF NAYE") { _, _ -> applyImport(l, false) }
             .setNeutralButton("Cancel", null).show()
     }
     private fun applyImport(l: List<SheetLot>, replace: Boolean) {
-        var added = 0
+        var changed = 0
+        val newKeys = HashSet<String>()
+        for (s in l) {
+            newKeys.add(s.key)
+            val ex = Store.lots[s.key]
+            if (ex == null) {
+                val nl = Lot(s.key, s.product, s.len, s.width, s.nw, s.qty)
+                Store.lots[s.key] = nl
+                Store.addLog("ADJ", nl, s.qty); changed++
+            } else if (replace && ex.qty != s.qty) {
+                val d = s.qty - ex.qty
+                ex.qty = s.qty
+                Store.addLog("ADJ", ex, d); changed++
+            }
+        }
         if (replace) {
-            val nl = LinkedHashMap<String, Lot>()
-            for (s in l) { nl[s.key] = Lot(s.key, s.product, s.len, s.width, s.nw, s.qty); added++ }
-            Store.lots = nl
-        } else {
-            for (s in l) if (!Store.lots.containsKey(s.key)) { Store.lots[s.key] = Lot(s.key, s.product, s.len, s.width, s.nw, s.qty); added++ }
+            for (lt in Store.lots.values) {
+                if (lt.key !in newKeys && lt.qty > 0) { val d = -lt.qty; lt.qty = 0; Store.addLog("ADJ", lt, d); changed++ }
+            }
         }
         Store.save(); refresh(); feedback(true)
-        toast(if (replace) "$added lots import ho gaye ✔" else "$added naye lots jude ✔")
+        toast(if (replace) "$changed lots update ho gaye ✔" else "$changed naye lots jude ✔")
     }
 
     /* ---------- EXCEL REPORT ---------- */
     private fun reportDialog() {
         val labels = listOf("Aaj", "Pichhle 7 din", "Is mahine", "Sab (poori history)")
-        AlertDialog.Builder(this).setTitle("Movement report kis period ki?")
+        AlertDialog.Builder(this).setTitle("Ledger / movement report kis period ki?")
             .setItems(arrayOf("📅  Aaj", "🗓  Pichhle 7 din", "📆  Is mahine", "📚  Sab (poori history)")) { _, w ->
-                val td = startOfDay()
-                val c = Calendar.getInstance(); c.set(Calendar.DAY_OF_MONTH, 1)
-                val from = when (w) { 0 -> td; 1 -> td - 6 * 86400000L; 2 -> startOfDay(c.timeInMillis); else -> 0L }
-                makeReport(from, labels[w])
+                makeReport(periodFrom(w), labels[w])
             }.show()
     }
     private fun makeReport(from: Long, label: String) {
@@ -1353,7 +1522,7 @@ class MainActivity : AppCompatActivity() {
 
         val sm = Xl.Sheet("Summary", listOf(28, 16, 12, 12))
         sm.add(2, "NOVACOAT - Box Stock Report")
-        sm.add(0, "Movement period", label)
+        sm.add(0, "Period", label)
         sm.add(0, "Generated", fd(System.currentTimeMillis()))
         sm.add(0)
         sm.add(1, "Product", "Lots", "Boxes")
@@ -1363,19 +1532,25 @@ class MainActivity : AppCompatActivity() {
         sm.add(1, "Product", "Width", "Boxes")
         ls.groupBy { it.product + "|" + it.width }.forEach { (_, v) -> sm.add(0, v[0].product, v[0].width, v.sumOf { it.qty }) }
         sm.add(0)
-        val inn = mv.filter { it.type == "IN" }; val outt = mv.filter { it.type == "OUT" }
         sm.add(1, "Movement ($label)", "Boxes")
-        sm.add(0, "Stock IN", inn.sumOf { it.n })
-        sm.add(0, "Stock OUT", outt.sumOf { it.n })
+        sm.add(0, "Stock IN", mv.filter { it.type == "IN" }.sumOf { it.n })
+        sm.add(0, "Stock OUT", mv.filter { it.type == "OUT" }.sumOf { it.n })
+        sm.add(0, "Adjust / Import (net)", mv.filter { it.type == "ADJ" }.sumOf { it.n })
 
         val st = Xl.Sheet("Stock", listOf(6, 16, 14, 14, 16, 10))
         st.add(1, "Sr", "Product", "Width", "Length (Mtr)", "Net Wt (Kg/box)", "Boxes")
         ls.forEachIndexed { i, l -> st.add(0, i + 1, l.product, l.width, l.len, l.nw, l.qty) }
 
+        val lr = ledgerRows(from).sortedWith(compareBy<LRow>({ it.lot.product }, { -(mm(it.lot.width).toIntOrNull() ?: 0) }, { it.lot.nw }))
+        val lg = Xl.Sheet("Ledger", listOf(16, 12, 14, 16, 10, 8, 8, 10))
+        lg.add(1, "Product", "Width", "Length (Mtr)", "Net Wt (Kg/box)", "Opening", "IN", "OUT", "Closing")
+        lr.forEach { lg.add(0, it.lot.product, it.lot.width, it.lot.len, it.lot.nw, it.open, it.inn, it.out, it.close) }
+        lg.add(1, "TOTAL", "", "", "", lr.sumOf { it.open }, lr.sumOf { it.inn }, lr.sumOf { it.out }, lr.sumOf { it.close })
+
         val mo = Xl.Sheet("Movement", listOf(18, 8, 16, 14, 12, 14, 8))
         mo.add(1, "Date", "Type", "Product", "Width", "Length", "Net Wt", "Boxes")
         mv.forEach { mo.add(0, fd(it.t), it.type, it.product, it.width, it.len, it.nw, it.n) }
-        return listOf(sm, st, mo)
+        return listOf(sm, st, lg, mo)
     }
 
     /* ---------- FORMS & DIALOGS ---------- */
@@ -1432,7 +1607,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private fun manualOut() {
-        chooseLot("") { lot ->
+        chooseLot(null) { lot ->
             askNumber("Kitne box nikalne hain? (stock: ${lot.qty})", 1) { n ->
                 afterCommit(Store.commit("OUT", lot.key, n, null), "${prodShort(lot.product)} ${lot.width}", "OUT")
             }
@@ -1442,11 +1617,12 @@ class MainActivity : AppCompatActivity() {
         val l = Store.lots[k] ?: return
         val title = "${prodShort(l.product)} | ${l.width}\n${numStr(l.len)} m · ${numStr(l.nw)} kg/box · ${l.qty} box"
         AlertDialog.Builder(this).setTitle(title)
-            .setItems(arrayOf("➕  Box add karo (IN)", "➖  Box nikalo (OUT)", "✏  Lot edit", "🗑  Lot delete")) { _, w ->
+            .setItems(arrayOf("➕  Box add karo (IN)", "➖  Box nikalo (OUT)", "📒  Ledger dekho", "✏  Lot edit", "🗑  Lot delete")) { _, w ->
                 when (w) {
                     0 -> askNumber("Kitne box add karne hain?", 1) { n -> afterCommit(Store.commit("IN", k, n, null), "${prodShort(l.product)} ${l.width}", "IN") }
                     1 -> askNumber("Kitne box nikalne hain? (stock: ${l.qty})", 1) { n -> afterCommit(Store.commit("OUT", k, n, null), "${prodShort(l.product)} ${l.width}", "OUT") }
-                    2 -> editLot(k)
+                    2 -> lotLedger(k)
+                    3 -> editLot(k)
                     else -> confirm("Ye lot delete karna hai?") { Store.lots.remove(k); Store.save(); refresh() }
                 }
             }.show()
@@ -1466,7 +1642,9 @@ class MainActivity : AppCompatActivity() {
             val nk = lotKey(p, len, w, nw)
             if (nk != k && Store.lots.containsKey(nk)) { toast("Ye lot pehle se hai"); return@form false }
             if (nk != k) { Store.lots.remove(k); l.key = nk; Store.lots[nk] = l; for (e in Store.logs) if (e.key == k) e.key = nk }
+            val dq = q - l.qty
             l.product = p; l.width = w; l.len = len; l.nw = nw; l.qty = q
+            if (dq != 0) Store.addLog("ADJ", l, dq)
             Store.save(); refresh(); toast("Update ho gaya"); true
         }
     }
